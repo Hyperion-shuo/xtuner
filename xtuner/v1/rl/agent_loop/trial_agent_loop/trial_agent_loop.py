@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import asyncio
 from builtins import BaseExceptionGroup, ExceptionGroup
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, nullcontext
 from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
 from pathlib import Path
 from typing import Any, Literal, NotRequired, TypedDict, cast
+from weakref import WeakKeyDictionary
 
 from mini_agent import Failure, ModelSettings, SequenceLimits
 from mini_agent.protocol import SamplingParams
@@ -74,6 +75,28 @@ class _TraceSession:
     stats: TraceExportStats | None = None
 
 
+_SHARED_POOL_SEMAPHORES: WeakKeyDictionary[
+    asyncio.AbstractEventLoop, dict[str, tuple[int, asyncio.Semaphore]]
+] = WeakKeyDictionary()
+
+
+def _get_shared_semaphore(pool_name: str, limit: int) -> asyncio.Semaphore:
+    """Return an event-loop-scoped asyncio.Semaphore shared across TrialAgentLoop tasks."""
+    loop = asyncio.get_running_loop()
+    pools = _SHARED_POOL_SEMAPHORES.setdefault(loop, {})
+    existing = pools.get(pool_name)
+    if existing is not None:
+        existing_limit, sem = existing
+        if existing_limit != limit:
+            raise ValueError(
+                f"Conflicting shared_concurrency_limit for pool {pool_name!r}: {existing_limit} vs {limit}"
+            )
+        return sem
+    sem = asyncio.Semaphore(limit)
+    pools[pool_name] = (limit, sem)
+    return sem
+
+
 class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     """在既有 AgentLoopConfig 上增补声明式 trial_cfg 与会话预算字段（不再强绑沙箱/Harness 私有配置）。"""
 
@@ -96,6 +119,8 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     limits: SequenceLimits
     budgets: Budgets = Budgets()
     max_concurrent_samples: int = Field(default=64, gt=0)
+    shared_concurrency_pool: str | None = Field(default=None, min_length=1)
+    shared_concurrency_limit: int | None = Field(default=None, gt=0)
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
@@ -110,6 +135,11 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
             and self.trial_cfg.build_admission_gate(self.max_concurrent_samples) is not None
         ):
             raise ValueError("Adaptive sandbox admission requires a single AgentLoop instance")
+        if self.shared_concurrency_pool is not None:
+            if self.shared_concurrency_limit is None:
+                raise ValueError("shared_concurrency_pool requires shared_concurrency_limit")
+            if self.cpu_resources is not None:
+                raise ValueError("shared_concurrency_pool requires local TrialAgentLoop instances (cpu_resources=None)")
         return self
 
     def build_local(
@@ -158,7 +188,17 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         if rollout_state.session_id is None:
             raise ValueError("TrialAgentLoop requires session_id")
         gate = self._admission
-        async with gate.acquire() if gate is not None else self._semaphore:
+        shared_pool = self.config.shared_concurrency_pool
+        shared_limit = self.config.shared_concurrency_limit
+
+        async def _enter_gates(stack: AsyncExitStack) -> None:
+            # Acquire per-task gate first so a task at its own cap never holds shared pool slots idle.
+            await stack.enter_async_context(gate.acquire() if gate is not None else self._semaphore)
+            if shared_pool is not None and shared_limit is not None:
+                await stack.enter_async_context(_get_shared_semaphore(shared_pool, shared_limit))
+
+        async with AsyncExitStack() as _concurrency_stack:
+            await _enter_gates(_concurrency_stack)
             raw_task: SerializedTaskInput = cast(SerializedTaskInput, rollout_state.extra_fields["task"])
             task: TaskInput = TaskInput.from_dict(raw_task)
             sid: str = str(rollout_state.session_id)

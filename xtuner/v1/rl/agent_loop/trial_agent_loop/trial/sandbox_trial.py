@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -175,15 +176,28 @@ class SandboxTrial(Trial, Generic[OptsT]):
             ws = None
             if name in self._spec.prepare:
                 prep = self._spec.prepare[name]
-                ws = await rt.prepare(
+                prep_coro = rt.prepare(
                     handle,
                     workspace=prep["workspace"],
                     setup=prep.get("setup"),
                     public_bundle=prep.get("public_bundle"),
                     services=self._services,
                 )
-                if isinstance(ws, Failure):
-                    return ws
+                can_preinstall = (
+                    name == self._spec.run_agent["sandbox"]
+                    and hasattr(rt, "preinstall_runtime")
+                    and getattr(getattr(rt, "harness", None), "runtime_archive", None) is not None
+                )
+                if can_preinstall:
+                    ws, rt_err = await asyncio.gather(prep_coro, rt.preinstall_runtime(handle))
+                    if isinstance(ws, Failure):
+                        return ws
+                    if isinstance(rt_err, Failure):
+                        return rt_err
+                else:
+                    ws = await prep_coro
+                    if isinstance(ws, Failure):
+                        return ws
             self._opened[name] = (handle, ws)
         return self._opened[name]
 

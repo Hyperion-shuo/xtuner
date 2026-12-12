@@ -278,6 +278,7 @@ class OpenSandboxClient:
     async def wait_ready(self, handle: ResourceHandle, *, timeout: float) -> Failure | None:
         try:
             async with asyncio.timeout(timeout):
+                poll_idx = 0
                 while True:
                     info = await self.get_info(handle.id, timeout=5.0)
                     if isinstance(info, Failure) and info.code == "SANDBOX_RESPONSE_INVALID":
@@ -297,7 +298,9 @@ class OpenSandboxClient:
                             )
                             if not isinstance(ping, Failure) and ping.is_success:
                                 return None
-                    await asyncio.sleep(1.0)
+                    delay = 0.25 if poll_idx < 4 else 0.5 if poll_idx < 10 else 1.0
+                    poll_idx += 1
+                    await asyncio.sleep(delay)
         except TimeoutError:
             return Failure("SANDBOX_NOT_READY", "create", handle.id)
 

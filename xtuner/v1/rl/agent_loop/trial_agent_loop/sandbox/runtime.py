@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import hashlib
 import json
 import logging
@@ -122,6 +123,43 @@ def sandbox_release_status(entry: _CreateEntry, delete_outcomes_by_id: dict[str,
     return "TTL" if entry.receipt.effective_expiry else "UNCONTAINED"
 
 
+
+_NODE_CACHE_MIN_BYTES = 10 * 1024 * 1024
+
+
+def _read_bundle_bytes(host_tar: str) -> bytes:
+    """Read a bundle archive, transparently caching large runtime tarballs in node-local storage.
+
+    Avoids simultaneous GPFS read storms when hundreds of concurrent Ray workers unpack the same
+    180-300 MB runtime archive on a node. Falls back cleanly to direct reads on any local FS error.
+    """
+    src_path = Path(host_tar)
+    try:
+        st = src_path.stat()
+    except OSError:
+        return src_path.read_bytes()
+    if st.st_size < _NODE_CACHE_MIN_BYTES:
+        return src_path.read_bytes()
+
+    cache_dir = Path(os.environ.get("CRG_RUNTIME_CACHE_DIR", "/tmp/crg_runtime_cache"))
+    cache_file = cache_dir / f"{st.st_size}_{st.st_mtime_ns}_{src_path.name}"
+    try:
+        if cache_file.is_file() and cache_file.stat().st_size == st.st_size:
+            return cache_file.read_bytes()
+    except OSError:
+        pass
+
+    data = src_path.read_bytes()
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp_file = cache_dir / f".{cache_file.name}.{os.getpid()}.{uuid4().hex}.tmp"
+        tmp_file.write_bytes(data)
+        os.replace(tmp_file, cache_file)
+    except OSError:
+        pass
+    return data
+
+
 class SandboxRuntime:
     def __init__(
         self,
@@ -164,6 +202,7 @@ class SandboxRuntime:
         self._delete_tasks_by_id: dict[str, asyncio.Task[Failure | None]] = {}
         self._jobs: list[Job] = []
         self._close_task: asyncio.Task[None] | None = None
+        self._installed_runtimes: set[str] = set()
 
     async def __aenter__(self) -> SandboxRuntime:
         return self
@@ -1025,15 +1064,38 @@ class SandboxRuntime:
 
         return None
 
+    async def preinstall_runtime(self, resource: ResourceHandle) -> Failure | None:
+        """Install harness runtime_archive into runtime_dir once per sandbox handle.
+
+        Safe to run concurrently with workspace preparation because runtime_dir is disjoint from
+        the task workspace and setup job directory.
+        """
+        if self.harness.runtime_archive is None or resource.id in self._installed_runtimes:
+            return None
+        installed = await self._unpack_bundle(resource, self.harness.runtime_archive, self.harness.runtime_dir)
+        if isinstance(installed, Failure):
+            return installed
+        self._installed_runtimes.add(resource.id)
+        return None
+
     @observe_phase("runtime/upload_unpack", failure=Failure)
     async def _unpack_bundle(self, resource: ResourceHandle, host_tar: str, dest_dir: str) -> Failure | None:
         remote_tar: str = f"/tmp/{uuid4().hex}.tar"
-        up = await self.client.upload(resource, remote_tar, Path(host_tar).read_bytes(), timeout=self.budgets.request)
+        payload: bytes = await asyncio.to_thread(_read_bundle_bytes, host_tar)
+        up = await self.client.upload(resource, remote_tar, payload, timeout=self.budgets.request)
         if isinstance(up, Failure):
             return up
+        if host_tar.endswith((".tar.gz", ".tgz")):
+            tar_extract = (
+                f"if command -v pigz >/dev/null 2>&1; then "
+                f"tar --use-compress-program=pigz -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)}; "
+                f"else tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)}; fi"
+            )
+        else:
+            tar_extract = f"tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)}"
         unpack_cmd: str = (
             f"mkdir -p {shlex.quote(dest_dir)} && "
-            f"tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)} && "
+            f"{tar_extract} && "
             f"rm -f {shlex.quote(remote_tar)}"
         )
         out = await self.client.exec(
@@ -1250,10 +1312,11 @@ class SandboxRuntime:
         environment supplied to tools.
         """
         res: ResourceHandle = workspace.resource
-        if self.harness.runtime_archive is not None:
+        if self.harness.runtime_archive is not None and res.id not in self._installed_runtimes:
             installed = await self._unpack_bundle(res, self.harness.runtime_archive, self.harness.runtime_dir)
             if isinstance(installed, Failure):
                 return installed
+            self._installed_runtimes.add(res.id)
 
         if self.tool_user is not None:
             access_err = await self._configure_worker_access(job, workspace.path, self.tool_user)
