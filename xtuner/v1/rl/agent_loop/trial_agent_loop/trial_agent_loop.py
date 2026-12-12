@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from builtins import BaseExceptionGroup, ExceptionGroup
-from contextlib import AsyncExitStack, nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
+import time
 from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
@@ -25,6 +26,7 @@ from xtuner.v1.data_proto.rl_data import (
     get_group_status,
 )
 from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
+from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     Budgets,
@@ -75,26 +77,180 @@ class _TraceSession:
     stats: TraceExportStats | None = None
 
 
-_SHARED_POOL_SEMAPHORES: WeakKeyDictionary[
-    asyncio.AbstractEventLoop, dict[str, tuple[int, asyncio.Semaphore]]
-] = WeakKeyDictionary()
+@dataclass(eq=False)
+class _FixedWaitEntry:
+    seq: int
+    task_id: str | None
+    weight: float
 
 
-def _get_shared_semaphore(pool_name: str, limit: int) -> asyncio.Semaphore:
-    """Return an event-loop-scoped asyncio.Semaphore shared across TrialAgentLoop tasks."""
+class _SharedFixedGate:
+    """Weighted fair work-stealing fixed-limit gate with optional pre-create pacing."""
+
+    def __init__(self, maximum: int, *, allocate_interval_s: float = 0.0) -> None:
+        self.max = maximum
+        self.allocate_interval_s = float(allocate_interval_s)
+        self.n = 0
+        self.waiters = 0
+        self._next_alloc_at = 0.0
+        self._wait_seq = 0
+        self._grant_seq = 0
+        self._wait_entries: list[_FixedWaitEntry] = []
+        self._task_in_flight: dict[str, int] = {}
+        self._task_last_grant: dict[str, int] = {}
+        self._changed = asyncio.Event()
+        self._alarm: asyncio.TimerHandle | None = None
+        self._alarm_at: float | None = None
+
+    def _pulse(self) -> None:
+        old, self._changed = self._changed, asyncio.Event()
+        old.set()
+
+    def _tick_due(self) -> None:
+        self._alarm = None
+        self._alarm_at = None
+        self._pulse()
+
+    def _schedule_alarm(self, wake_at: float) -> None:
+        if self._alarm is not None:
+            if self._alarm_at is not None and wake_at < self._alarm_at - 1e-6:
+                self._alarm.cancel()
+                self._alarm = None
+                self._alarm_at = None
+            else:
+                return
+        delay = max(0.0, wake_at - time.monotonic())
+        self._alarm = asyncio.get_running_loop().call_later(delay, self._tick_due)
+        self._alarm_at = wake_at
+
+    def _is_next_waiter(self, entry: _FixedWaitEntry) -> bool:
+        if not self._wait_entries or all(item.task_id is None for item in self._wait_entries):
+            return True
+        best = min(
+            self._wait_entries,
+            key=lambda item: (
+                self._task_in_flight.get(item.task_id or "", 0) / item.weight,
+                self._task_last_grant.get(item.task_id or "", -1),
+                item.seq,
+            ),
+        )
+        return best is entry
+
+    @asynccontextmanager
+    async def acquire(self, *, task_id: str | None = None, weight: float = 1.0):
+        self._wait_seq += 1
+        entry = _FixedWaitEntry(seq=self._wait_seq, task_id=task_id, weight=float(weight))
+        self._wait_entries.append(entry)
+        self.waiters += 1
+        try:
+            while True:
+                now = time.monotonic()
+                pacing_ok = self.allocate_interval_s <= 0.0 or now >= self._next_alloc_at
+                if self.n < self.max and pacing_ok and self._is_next_waiter(entry):
+                    self.n += 1
+                    if task_id is not None:
+                        self._grant_seq += 1
+                        self._task_in_flight[task_id] = self._task_in_flight.get(task_id, 0) + 1
+                        self._task_last_grant[task_id] = self._grant_seq
+                    if self.allocate_interval_s > 0.0:
+                        self._next_alloc_at = now + self.allocate_interval_s
+                    if entry in self._wait_entries:
+                        self._wait_entries.remove(entry)
+                    if self._wait_entries:
+                        if self.allocate_interval_s <= 0.0:
+                            self._pulse()
+                        else:
+                            self._schedule_alarm(self._next_alloc_at)
+                    break
+                if self.n < self.max and not pacing_ok:
+                    self._schedule_alarm(self._next_alloc_at)
+                await self._changed.wait()
+        finally:
+            if entry in self._wait_entries:
+                self._wait_entries.remove(entry)
+            self.waiters -= 1
+            if not self.waiters and self._alarm is not None:
+                self._alarm.cancel()
+                self._alarm = None
+                self._alarm_at = None
+        try:
+            yield
+        finally:
+            self.n -= 1
+            if task_id is not None:
+                rem = self._task_in_flight.get(task_id, 0) - 1
+                if rem > 0:
+                    self._task_in_flight[task_id] = rem
+                else:
+                    self._task_in_flight.pop(task_id, None)
+            self._pulse()
+
+
+@dataclass(frozen=True)
+class _SharedPoolEntry:
+    limit: int
+    adaptive: bool
+    cost: tuple[float, float, int] | None
+    allocate_interval_s: float
+    ramp_step: int
+    gate: AdaptiveConcurrencyGate | _SharedFixedGate
+
+
+_SHARED_POOL_GATES: WeakKeyDictionary[asyncio.AbstractEventLoop, dict[str, _SharedPoolEntry]] = WeakKeyDictionary()
+
+
+def _get_or_create_shared_pool(
+    config: TrialAgentLoopConfig,
+    logger: Logger,
+) -> AdaptiveConcurrencyGate | _SharedFixedGate:
+    """Return a single event-loop-scoped shared pool gate (adaptive quota ledger or fixed fair gate)."""
+    pool_name = cast(str, config.shared_concurrency_pool)
+    limit = cast(int, config.shared_concurrency_limit)
+    allocate_interval_s = float(config.shared_allocate_interval_s)
+    ramp_step = int(config.shared_ramp_step)
+
     loop = asyncio.get_running_loop()
-    pools = _SHARED_POOL_SEMAPHORES.setdefault(loop, {})
+    pools = _SHARED_POOL_GATES.setdefault(loop, {})
+    candidate = config.trial_cfg.build_admission_gate(limit)
+    adaptive = candidate is not None
+    cost = candidate.cost if candidate is not None else None
+
     existing = pools.get(pool_name)
     if existing is not None:
-        existing_limit, sem = existing
-        if existing_limit != limit:
+        if (existing.limit, existing.adaptive, existing.cost, existing.allocate_interval_s, existing.ramp_step) != (
+            limit,
+            adaptive,
+            cost,
+            allocate_interval_s,
+            ramp_step,
+        ):
             raise ValueError(
-                f"Conflicting shared_concurrency_limit for pool {pool_name!r}: {existing_limit} vs {limit}"
+                f"Conflicting shared pool config for {pool_name!r}: "
+                f"existing=(limit={existing.limit}, adaptive={existing.adaptive}, cost={existing.cost}, "
+                f"allocate_interval_s={existing.allocate_interval_s}, ramp_step={existing.ramp_step}) vs "
+                f"new=(limit={limit}, adaptive={adaptive}, cost={cost}, "
+                f"allocate_interval_s={allocate_interval_s}, ramp_step={ramp_step})"
             )
-        return sem
-    sem = asyncio.Semaphore(limit)
-    pools[pool_name] = (limit, sem)
-    return sem
+        return existing.gate
+
+    if candidate is not None:
+        candidate.configure_pacing(allocate_interval_s=allocate_interval_s, ramp_step=ramp_step)
+        candidate.logger = logger
+        candidate.context["run_id"] = config.model_name
+        candidate.context["shared_pool"] = pool_name
+        gate: AdaptiveConcurrencyGate | _SharedFixedGate = candidate
+    else:
+        gate = _SharedFixedGate(limit, allocate_interval_s=allocate_interval_s)
+
+    pools[pool_name] = _SharedPoolEntry(
+        limit=limit,
+        adaptive=adaptive,
+        cost=cost,
+        allocate_interval_s=allocate_interval_s,
+        ramp_step=ramp_step,
+        gate=gate,
+    )
+    return gate
 
 
 class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
@@ -121,6 +277,10 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     max_concurrent_samples: int = Field(default=64, gt=0)
     shared_concurrency_pool: str | None = Field(default=None, min_length=1)
     shared_concurrency_limit: int | None = Field(default=None, gt=0)
+    shared_concurrency_task_id: str | None = Field(default=None, min_length=1)
+    shared_concurrency_weight: float = Field(default=1.0, gt=0, allow_inf_nan=False)
+    shared_allocate_interval_s: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
+    shared_ramp_step: int = Field(default=8, gt=0)
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
     observability: bool = True
@@ -171,10 +331,18 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         )
         self.config: TrialAgentLoopConfig = config
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
-        self._admission = config.trial_cfg.build_admission_gate(config.max_concurrent_samples)
-        if self._admission is not None:
-            self._admission.logger = self.logger
-            self._admission.context["run_id"] = config.model_name
+        if config.shared_concurrency_pool is not None:
+            # Shared pool tasks share one event-loop-scoped AdaptiveConcurrencyGate rather than polling independently.
+            self._admission = None
+        else:
+            self._admission = config.trial_cfg.build_admission_gate(config.max_concurrent_samples)
+            if self._admission is not None:
+                self._admission.configure_pacing(
+                    allocate_interval_s=config.shared_allocate_interval_s,
+                    ramp_step=config.shared_ramp_step,
+                )
+                self._admission.logger = self.logger
+                self._admission.context["run_id"] = config.model_name
         self.trace_store = get_store()
         # 准入闸门只留在宿主；Trial配置仍为声明式，执行端自行构建Runner/client。
 
@@ -187,15 +355,26 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
     ) -> list[RolloutState]:
         if rollout_state.session_id is None:
             raise ValueError("TrialAgentLoop requires session_id")
-        gate = self._admission
         shared_pool = self.config.shared_concurrency_pool
         shared_limit = self.config.shared_concurrency_limit
+        shared_gate = _get_or_create_shared_pool(self.config, self.logger) if shared_pool is not None else None
+        gate: AdaptiveConcurrencyGate | None = (
+            shared_gate if isinstance(shared_gate, AdaptiveConcurrencyGate) else self._admission
+        )
 
         async def _enter_gates(stack: AsyncExitStack) -> None:
-            # Acquire per-task gate first so a task at its own cap never holds shared pool slots idle.
-            await stack.enter_async_context(gate.acquire() if gate is not None else self._semaphore)
-            if shared_pool is not None and shared_limit is not None:
-                await stack.enter_async_context(_get_shared_semaphore(shared_pool, shared_limit))
+            if shared_gate is not None and shared_limit is not None:
+                # Only enforce per-task cap when explicitly tighter than the shared pool limit.
+                if self.config.max_concurrent_samples < shared_limit:
+                    await stack.enter_async_context(self._semaphore)
+                await stack.enter_async_context(
+                    shared_gate.acquire(
+                        task_id=self.config.shared_concurrency_task_id,
+                        weight=self.config.shared_concurrency_weight,
+                    )
+                )
+            else:
+                await stack.enter_async_context(gate.acquire() if gate is not None else self._semaphore)
 
         async with AsyncExitStack() as _concurrency_stack:
             await _enter_gates(_concurrency_stack)

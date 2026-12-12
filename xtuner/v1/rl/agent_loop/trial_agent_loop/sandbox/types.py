@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import mini_agent as ma
 from mini_agent import Failure
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import SerializedResourceSpec
@@ -44,6 +44,15 @@ class SandboxConfig(BaseModel):
     credential_file: str
     cluster_name: GatewayCluster = "hbox"  # env_gateway 专用：pbox / hbox / dbox
     user: str = "autoolchain"  # env_gateway 专用：用户标识
+    default_ratio: int = Field(default=1, ge=1)  # HBox 默认超分比（如 4 表示申请 0.5C/1Gi -> 上限 2C/4Gi）
+    task_label: str | None = Field(default=None, min_length=1)  # 可选 metadata.task 归属标签
+
+    @field_validator("default_ratio", mode="before")
+    @classmethod
+    def _reject_bool_ratio(cls, value):
+        if isinstance(value, bool):
+            raise TypeError("default_ratio does not accept bool")
+        return value
 
 
 OptsT = TypeVar("OptsT", bound=Mapping[str, object])

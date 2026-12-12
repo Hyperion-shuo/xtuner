@@ -164,11 +164,14 @@ class SandboxTrial(Trial, Generic[OptsT]):
         # 同名资源沿用首次创建和准备回执，因此不重发 POST 或 setup。
         if name not in self._opened:
             box = self._spec.sandboxes[name]
+            box_resources = ResourceSpec(**box["resources"]) if box.get("resources") is not None else None
+            if box_resources is not None:
+                box_resources = self.cfg.apply_resource_override(box_resources)
             handle = await rt.acquire(
                 name,
                 image=box["image"],
                 ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
-                resources=ResourceSpec(**box["resources"]) if box.get("resources") is not None else None,
+                resources=box_resources,
                 network_policy=box.get("network_policy"),
             )
             if isinstance(handle, Failure):

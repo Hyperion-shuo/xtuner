@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Literal, TypeAlias
 
 import mini_agent as ma
 from mini_agent import JsonObject
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 from typing_extensions import NotRequired, TypedDict
 
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
@@ -29,24 +29,40 @@ TrialTerminal: TypeAlias = ma.TerminalStatus | Literal["AgentTimeout"]
 
 
 class SerializedResourceSpec(TypedDict, total=False):
-    cpus: int | None
+    cpus: int | float | None
     memory_mb: int | None
     storage_mb: int | None
+    ratio: int | None
 
 
 class ResourceSpec(BaseModel):
     """SandboxTrial 与 HarborTrialAdapter 共用的统一数值资源规格（由 Pydantic 原生校验正数）。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
-    cpus: int | None = Field(default=None, gt=0)  # 逻辑 CPU 核数（如 1 / 2 / 4）
-    memory_mb: int | None = Field(default=None, gt=0)  # 内存 MB（如 2048 / 8192）
+    cpus: float | None = Field(default=None, gt=0, allow_inf_nan=False)  # 逻辑 CPU 核数（支持 0.5 / 1 / 2 / 4）
+    memory_mb: int | None = Field(default=None, gt=0)  # 内存 MB（如 1024 / 2048 / 8192）
     storage_mb: int | None = Field(default=None, gt=0)  # 可选磁盘 MB
+    ratio: int | None = Field(default=None, ge=1)  # 平台超分比（如 HBox ratio=4：0.5C/1GiB 申请 -> 2C/4GiB 上限）
+
+    @field_validator("cpus", "memory_mb", "storage_mb", "ratio", mode="before")
+    @classmethod
+    def _reject_bool(cls, value):
+        if isinstance(value, bool):
+            raise TypeError("ResourceSpec numeric fields do not accept bool")
+        return value
 
     def is_empty(self) -> bool:
-        return self.cpus is None and self.memory_mb is None and self.storage_mb is None
+        return self.cpus is None and self.memory_mb is None and self.storage_mb is None and self.ratio is None
 
     def to_dict(self) -> SerializedResourceSpec:
-        return {"cpus": self.cpus, "memory_mb": self.memory_mb, "storage_mb": self.storage_mb}
+        out: SerializedResourceSpec = {
+            "cpus": self.cpus,
+            "memory_mb": self.memory_mb,
+            "storage_mb": self.storage_mb,
+        }
+        if self.ratio is not None:
+            out["ratio"] = self.ratio
+        return out
 
 
 def resolve_resources(
@@ -60,6 +76,7 @@ def resolve_resources(
         storage_mb=task.storage_mb
         if task and task.storage_mb is not None
         else (default.storage_mb if default else None),
+        ratio=task.ratio if task and task.ratio is not None else (default.ratio if default else None),
     )
 
 
@@ -166,9 +183,18 @@ class TrialConfig(ABC, BaseModel):
 
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
     default_resources: ResourceSpec | None = None  # 任务集默认资源（单样本未指定字段时回退使用）
+    resource_override: ResourceSpec | None = None  # 实验级资源覆写（优先级高于单样本 TaskInput.resources）
+
+    def apply_resource_override(self, resources: ResourceSpec | None) -> ResourceSpec | None:
+        if self.resource_override is None:
+            return resources
+        return resolve_resources(self.resource_override, resources)
 
     def resolve_task_resources(self, task_resources: ResourceSpec | None) -> ResourceSpec:
-        return resolve_resources(task_resources, self.default_resources)
+        resolved = resolve_resources(task_resources, self.default_resources)
+        if self.resource_override is not None:
+            return resolve_resources(self.resource_override, resolved)
+        return resolved
 
     def build_admission_gate(self, max_samples: int) -> AdaptiveConcurrencyGate | None:
         return None

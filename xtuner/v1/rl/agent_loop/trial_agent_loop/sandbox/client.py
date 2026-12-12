@@ -119,7 +119,8 @@ def _format_k8s_resources(res: ResourceSpec) -> JsonObject:
     """将统一数值 ResourceSpec 转换为 OpenSandbox / env-gateway 所需的 K8s 风格字段。"""
     out: JsonObject = {}
     if res.cpus is not None:
-        out["cpu"] = str(res.cpus)
+        cpus = float(res.cpus)
+        out["cpu"] = str(int(cpus)) if cpus.is_integer() else f"{cpus:g}"
     if res.memory_mb is not None:
         out["memory"] = f"{res.memory_mb}Mi"
     if res.storage_mb is not None:
@@ -491,10 +492,14 @@ class HBoxClient(OpenSandboxClient):
                 "entrypoint": ["sleep", "inf"],
                 "resources": _format_k8s_resources(resources),
                 "lifecycleMinutes": ceil(ttl / 60),
-                "ratio": 1,
+                "ratio": resources.ratio if resources.ratio is not None else self.cfg.default_ratio,
                 "ports": [{"containerPort": port, "name": f"p{port}"} for port in sorted({18080, 44772, *ports})],
                 "env": {"EXECD_ACCESS_TOKEN": token},
-                "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
+                "metadata": {
+                    "purpose": "agent-rl-" + self.session_id,
+                    "operation_id": op_id,
+                    **({"task": self.cfg.task_label} if self.cfg.task_label else {}),
+                },
             },
         )
         if isinstance(response, Failure):
