@@ -74,6 +74,23 @@ def image_token_spans(prompt_ids: list[int], image_token_id: int, image_count: i
     return spans
 
 
+def collapse_image_token_runs(token_ids: list[int], image_token_id: int) -> tuple[list[int], int]:
+    """Collapse each contiguous run of ``image_token_id`` into a single placeholder token."""
+    collapsed: list[int] = []
+    run_count = 0
+    in_run = False
+    for token_id in token_ids:
+        if token_id == image_token_id:
+            if not in_run:
+                collapsed.append(token_id)
+                run_count += 1
+                in_run = True
+        else:
+            collapsed.append(token_id)
+            in_run = False
+    return collapsed, run_count
+
+
 def image_training_info(processor: Any, images: list[str], input_ids: list[int]) -> tuple[dict, np.ndarray | None]:
     """Build image inputs and optional positions without retokenizing generated text."""
     if processor is None:

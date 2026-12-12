@@ -981,3 +981,190 @@ def test_multimodal_prefix_stream_turns_commit_delta_images(prefix_server):
     assert trace["logprobs"] == [0.0] * len(prompt0) + [-0.25, 0, 0, 0, -0.25]
     assert trace["image_data"] == [red, blue]
     assert ray.get(obj.store.release_sessions.remote(["s"])) == ["s"]
+
+
+
+def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_anthropic(prefix_server):
+    """Regression test for GLM-5.3 multimodal multi-turn TITO prefix reuse."""
+    from xtuner.v1.rl.rollout.multimodal import collapse_image_token_runs
+    from xtuner.v1.rl.rollout.session_server import FMT_ANTHROPIC, FMT_OPENAI, _anthropic_request_to_openai
+
+    assert collapse_image_token_runs([10, 99, 99, 99, 11, 99, 99, 12], 99) == ([10, 99, 11, 99, 12], 2)
+
+    IMG_ID = 99
+    OBS_ID = 77
+    VOCAB = {"<|image|>": IMG_ID, "<|observation|>": OBS_ID}
+
+    class DriftTokenizer:
+        all_special_ids = [OBS_ID]
+        eos_token = "<|endoftext|>"
+
+        def apply_chat_template(self, messages, tools=None, add_generation_prompt=True, tokenize=False, **kwargs):
+            parts = []
+            for m in messages:
+                role = m["role"]
+                content = m.get("content", "")
+                if isinstance(content, list):
+                    txt = "".join(
+                        "<|image|>" if b.get("type") == "image_url" else b.get("text", "")
+                        for b in content
+                    )
+                else:
+                    txt = str(content or "")
+                if role == "user":
+                    parts.append(f"<|user|>{txt}")
+                elif role == "assistant":
+                    rc = m.get("reasoning_content") or ""
+                    tc = m.get("tool_calls") or []
+                    tc_str = "\n<tool_call>run</tool_call>\n" if tc else ""
+                    parts.append(f"<|assistant|><think>{rc}</think>{txt}{tc_str}")
+                elif role == "tool":
+                    parts.append(f"<|observation|><tool_response>{txt}</tool_response>")
+            if add_generation_prompt:
+                parts.append("<|assistant|><think>")
+            return "".join(parts)
+
+        def encode(self, text, add_special_tokens=False):
+            out = []
+            i = 0
+            while i < len(text):
+                matched = False
+                for tok, tid in VOCAB.items():
+                    if text.startswith(tok, i):
+                        out.append(tid)
+                        i += len(tok)
+                        matched = True
+                        break
+                if not matched:
+                    out.append(1000 + ord(text[i]))
+                    i += 1
+            return out
+
+        def decode(self, ids, skip_special_tokens=False):
+            rev = {v: k for k, v in VOCAB.items()}
+            return "".join(rev.get(x, chr(x - 1000) if x >= 1000 else "") for x in ids)
+
+    obj = prefix_server
+    obj.tokenizer = DriftTokenizer()
+    obj.stop_word = "<|endoftext|>"
+    obj.multimodal_trace_image_token_id = IMG_ID
+    obj.enable_return_routed_experts = True
+
+    def expand_images(raw_ids, n_images):
+        assert raw_ids.count(IMG_ID) == n_images
+        expanded = []
+        for t in raw_ids:
+            if t == IMG_ID:
+                expanded.extend([IMG_ID, IMG_ID, IMG_ID])
+            else:
+                expanded.append(t)
+        return expanded
+
+    def run_turn(req_body, fmt, rid, turn_idx):
+        worker_req = asyncio.run(obj.on_request(req_body, fmt))
+        if worker_req.get("input_ids") is not None:
+            assert worker_req["messages"] == []
+            prompt_ids = expand_images(worker_req["input_ids"], len(worker_req["image_data"]))
+        else:
+            msgs = worker_req["messages"]
+            if fmt == FMT_ANTHROPIC:
+                msgs, _ = _anthropic_request_to_openai(worker_req, merge_inline_system=False)
+            rendered = obj.tokenizer.apply_chat_template(msgs, add_generation_prompt=True, tokenize=False)
+            raw_ids = obj.tokenizer.encode(rendered)
+            n_imgs = sum(
+                1
+                for m in msgs
+                if isinstance(m.get("content"), list)
+                for b in m["content"]
+                if b.get("type") == "image_url"
+            )
+            prompt_ids = expand_images(raw_ids, n_imgs)
+        # Raw output_ids intentionally diverge from chat_template (no \n + extra <|observation|> + trailing <|observation|>)
+        out_ids = [500 + turn_idx, OBS_ID, 600 + turn_idx, OBS_ID]
+        routes = np.arange(len(prompt_ids) + len(out_ids) - 1).reshape(-1, 1, 1) + 100 * turn_idx
+        if fmt == FMT_ANTHROPIC:
+            resp = {
+                "id": rid,
+                "type": "message",
+                "role": "assistant",
+                "model": "test",
+                "content": [
+                    {"type": "thinking", "thinking": f"t{turn_idx}"},
+                    {"type": "tool_use", "id": f"c{turn_idx}", "name": "run", "input": {"k": turn_idx}},
+                ],
+                "stop_reason": "tool_use",
+                "prompt_token_ids": prompt_ids,
+                "output_ids": out_ids,
+                "output_token_logprobs": [[-0.1, t] for t in out_ids],
+                "routed_experts": routes,
+            }
+        else:
+            resp = {
+                "id": rid,
+                "prompt_token_ids": prompt_ids,
+                "choices": [
+                    {
+                        "message": {
+                            "role": "assistant",
+                            "reasoning_content": f"t{turn_idx}",
+                            "content": "",
+                            "tool_calls": [
+                                {"id": f"c{turn_idx}", "type": "function", "function": {"name": "run", "arguments": "{}"}}
+                            ],
+                        },
+                        "finish_reason": "tool_calls",
+                        "output_ids": out_ids,
+                        "output_token_logprobs": [[-0.1, t] for t in out_ids],
+                        "routed_experts": routes,
+                    }
+                ],
+            }
+        asyncio.run(obj.on_response(resp, fmt, req_body, lease=SimpleNamespace(request_id=rid, model_step=1)))
+        return worker_req, resp
+
+    red, blue, green = image_uri("red"), image_uri("blue"), image_uri("green")
+
+    # 1) OpenAI 3-turn multimodal TITO
+    sid_oai = "mm-tito-oai"
+    req = {**request([red]), "session_id": sid_oai}
+    w1, r1 = run_turn(req, FMT_OPENAI, "oai-1", 1)
+    req["messages"].extend([
+        r1["choices"][0]["message"],
+        {"role": "tool", "tool_call_id": "c1", "content": [{"type": "text", "text": "obs1"}, {"type": "image_url", "image_url": {"url": blue}}]},
+    ])
+    w2, r2 = run_turn(req, FMT_OPENAI, "oai-2", 2)
+    req["messages"].extend([
+        r2["choices"][0]["message"],
+        {"role": "tool", "tool_call_id": "c2", "content": [{"type": "text", "text": "obs2"}, {"type": "image_url", "image_url": {"url": green}}]},
+    ])
+    w3, r3 = run_turn(req, FMT_OPENAI, "oai-3", 3)
+
+    assert "input_ids" not in w1
+    assert w2["messages"] == [] and w2["image_data"] == [red, blue]
+    assert w3["messages"] == [] and w3["image_data"] == [red, blue, green]
+    assert [OBS_ID, OBS_ID] not in [w2["input_ids"][i : i + 2] for i in range(len(w2["input_ids"]) - 1)]
+
+    branches = ray.get(obj.store.export_session.remote(sid_oai, ["oai-1", "oai-2", "oai-3"]))
+    assert len(branches) == 1, f"Expected 1 merged OpenAI segment, got {len(branches)}"
+    assert branches[0]["request_ids"] == ["oai-1", "oai-2", "oai-3"]
+    assert branches[0]["image_data"] == [red, blue, green]
+    assert ray.get(obj.store.release_sessions.remote([sid_oai])) == [sid_oai]
+
+    # 2) Anthropic 2-turn multimodal TITO
+    sid_anth = "mm-tito-anth"
+    areq = {**anthropic_request([red]), "session_id": sid_anth, "system": "sys", "output_config": {"effort": "high"}}
+    aw1, a1 = run_turn(areq, FMT_ANTHROPIC, "anth-1", 1)
+    areq["messages"].extend([
+        {"role": "assistant", "content": a1["content"]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c1", "content": [anthropic_request([blue])["messages"][0]["content"][1], {"type": "text", "text": "ok"}]}]},
+    ])
+    aw2, a2 = run_turn(areq, FMT_ANTHROPIC, "anth-2", 2)
+
+    assert "input_ids" not in aw1
+    assert aw2["messages"] == [] and aw2["image_data"] == [red, blue]
+    assert "system" not in aw2 and "output_config" not in aw2
+    abranches = ray.get(obj.store.export_session.remote(sid_anth, ["anth-1", "anth-2"]))
+    assert len(abranches) == 1, f"Expected 1 merged Anthropic segment, got {len(abranches)}"
+    assert abranches[0]["request_ids"] == ["anth-1", "anth-2"]
+    assert abranches[0]["image_data"] == [red, blue]
+    assert ray.get(obj.store.release_sessions.remote([sid_anth])) == [sid_anth]

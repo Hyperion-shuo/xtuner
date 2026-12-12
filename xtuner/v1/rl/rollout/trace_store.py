@@ -229,6 +229,7 @@ class TokenizedSegment(BaseModel):
     messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
     tools: Any = Field(default=None, repr=False)
     finish_reason: Literal["stop", "length"] | None = None
+    rendered_prefix_text: str | None = Field(default=None, repr=False)
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -639,6 +640,54 @@ class RolloutTraceStore:
                 key, image_end = matches[end]
                 return key, end, image_end
         return "", 0, 0
+
+    def find_multimodal_text_prefix(
+        self,
+        session_id: str,
+        prompt_text: str,
+        image_keys: list[str],
+    ) -> tuple[str, list[int], int]:
+        """Find the longest committed multimodal turn whose rendered chat-template text prefixes ``prompt_text``."""
+        trie = self.sessions.get(session_id)
+        if trie is None or not prompt_text:
+            return "", [], 0
+        matches: dict[int, tuple[str, list[int], int] | None] = {}
+        stack: list[tuple[TreeNode, list[TokenizedSegment], int]] = [
+            (node, [], 0)
+            for key, node in trie.root.children.items()
+            if key.startswith(_MULTIMODAL_PREFIX)
+        ]
+        while stack:
+            node, path, image_offset = stack.pop()
+            segment = node.value
+            if not isinstance(segment, TokenizedSegment) or segment.image_keys is None:
+                continue
+            next_image_offset = image_offset + len(segment.image_keys)
+            if next_image_offset > len(image_keys) or image_keys[image_offset:next_image_offset] != segment.image_keys:
+                continue
+            next_path = [*path, segment]
+            rendered = segment.rendered_prefix_text
+            if (
+                segment.finish_reason is not None
+                and rendered
+                and prompt_text.startswith(rendered)
+                and (segment.token_ids or len(rendered) < len(prompt_text))
+            ):
+                length = len(rendered)
+                if length in matches:
+                    matches[length] = None
+                else:
+                    expanded_ids: list[int] = []
+                    for seg in next_path:
+                        expanded_ids.extend(seg.token_ids)
+                    matches[length] = (rendered, expanded_ids, next_image_offset)
+            for child in node.children.values():
+                stack.append((child, next_path, next_image_offset))
+        for length in sorted(matches, reverse=True):
+            hit = matches[length]
+            if hit is not None:
+                return hit
+        return "", [], 0
 
     def commit_multimodal_turn(
         self, session_id: str, prefix: str, prompt: TokenizedSegment | None, response: TokenizedSegment

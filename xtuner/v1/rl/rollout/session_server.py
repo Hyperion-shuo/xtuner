@@ -32,7 +32,7 @@ from xtuner.v1.utils import get_logger
 
 from .chat_template import canonicalize_messages_for_chat_template
 from .cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from .multimodal import collect_image_data, image_token_spans, image_trace_metadata
+from .multimodal import collapse_image_token_runs, collect_image_data, image_token_spans, image_trace_metadata
 from .request_gate import (
     FORWARD_TIMEOUT,
     PendingBackendError,
@@ -513,7 +513,8 @@ class SessionServer:
             openai_messages = req_body["messages"]
             openai_tools = req_body.get("tools", None)
 
-        if collect_image_data(openai_messages):
+        images = collect_image_data(openai_messages)
+        if images:
             # Streaming multimodal turns are safe to forward: the body below
             # forces the token-in-token-out extensions, and the SSE aggregator
             # recovers prompt_token_ids (``message_start``) together with
@@ -528,7 +529,7 @@ class SessionServer:
                 for k, v in req_body.items()
                 if k
                 not in _SESSION_SERVER_ONLY_KEYS
-                | {"input_ids", "logprobs", "top_logprobs", "routed_experts_start_len"}
+                | {"input_ids", "image_data", "logprobs", "top_logprobs", "routed_experts_start_len"}
             }
             worker_req.update(
                 return_token_ids=True,
@@ -536,6 +537,34 @@ class SessionServer:
                 return_logprob=True,
                 include_stop_str_in_output=True,
             )
+            if self.multimodal_trace_image_token_id is not None:
+                transcript, image_keys = image_trace_metadata(openai_messages)
+                prompt_text = self._render_multimodal_text(
+                    transcript, openai_tools, req_body, fmt, add_generation_prompt=True
+                )
+                if prompt_text:
+                    matched_text, expanded_prefix_ids, matched_images = (
+                        await self.store.find_multimodal_text_prefix.remote(session_id, prompt_text, image_keys)
+                    )
+                    if matched_text and expanded_prefix_ids:
+                        delta_text = prompt_text[len(matched_text) :]
+                        delta_text = self._strip_duplicate_turn_boundary(delta_text, expanded_prefix_ids[-1])
+                        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+                        collapsed_prefix_ids, prefix_image_runs = collapse_image_token_runs(
+                            expanded_prefix_ids, self.multimodal_trace_image_token_id
+                        )
+                        expected_delta_images = len(images) - matched_images
+                        if (
+                            prefix_image_runs == matched_images
+                            and delta_ids.count(self.multimodal_trace_image_token_id) == expected_delta_images
+                            and (collapsed_prefix_ids or delta_ids)
+                        ):
+                            worker_req["input_ids"] = collapsed_prefix_ids + delta_ids
+                            worker_req["image_data"] = images
+                            worker_req["messages"] = []
+                            if fmt == FMT_ANTHROPIC:
+                                worker_req.pop("system", None)
+                                worker_req.pop("output_config", None)
             return worker_req
 
         # Defensive scrub: an earlier round may have rendered ``<|im_end|>`` into
@@ -719,7 +748,9 @@ class SessionServer:
                 routed_experts_shared=lease is not None,
             )
             if reuse_prefix:
-                await self._commit_multimodal_prefix(session_id, prompt_ids, images, routes, response)
+                await self._commit_multimodal_prefix(
+                    session_id, prompt_ids, images, routes, response, orig_req_body=orig_req_body, fmt=fmt
+                )
                 return worker_resp
 
             prompt_expert = None
@@ -880,6 +911,52 @@ class SessionServer:
 
         return worker_resp
 
+    def _render_multimodal_text(
+        self,
+        transcript: list[dict[str, Any]],
+        tools: Any,
+        req_body: dict,
+        fmt: str,
+        *,
+        add_generation_prompt: bool,
+    ) -> str | None:
+        tokenizer = getattr(self, "tokenizer", None)
+        if tokenizer is None:
+            return None
+        stop_word = getattr(self, "stop_word", None)
+        sanitized = copy.deepcopy(transcript)
+        for msg in sanitized:
+            if isinstance(msg, dict) and "content" in msg:
+                msg["content"], _ = _strip_stop_word(msg["content"], stop_word)
+        try:
+            rendered = tokenizer.apply_chat_template(
+                canonicalize_messages_for_chat_template(sanitized),
+                tools=tools,
+                add_generation_prompt=add_generation_prompt,
+                tokenize=False,
+                **resolve_render_options(req_body, fmt),
+            )
+        except Exception:
+            return None
+        return rendered if isinstance(rendered, str) else None
+
+    def _strip_duplicate_turn_boundary(self, delta_text: str, last_token_id: int) -> str:
+        """Drop a leading turn-boundary special token when the prior output already ended with it."""
+        tokenizer = getattr(self, "tokenizer", None)
+        if not delta_text or tokenizer is None:
+            return delta_text
+        last_tok_str = tokenizer.decode([last_token_id], skip_special_tokens=False)
+        if not isinstance(last_tok_str, str) or not last_tok_str:
+            return delta_text
+        special_ids = getattr(tokenizer, "all_special_ids", ())
+        is_special = last_token_id in special_ids or (last_tok_str.startswith("<|") and last_tok_str.endswith("|>"))
+        if not is_special:
+            return delta_text
+        stripped = delta_text.lstrip("\n")
+        if stripped.startswith(last_tok_str):
+            return stripped[len(last_tok_str) :]
+        return delta_text
+
     async def _commit_multimodal_prefix(
         self,
         session_id: str,
@@ -887,6 +964,9 @@ class SessionServer:
         images: list[str],
         routes: np.ndarray | None,
         response: TokenizedSegment,
+        *,
+        orig_req_body: dict | None = None,
+        fmt: str = FMT_OPENAI,
     ) -> None:
         image_token_id = self.multimodal_trace_image_token_id
         assert image_token_id is not None and response.messages is not None
@@ -900,6 +980,11 @@ class SessionServer:
             raise ValueError("Native multimodal response adds unsupported image data")
         response.messages = transcript
         response.image_keys = []
+        if orig_req_body is not None:
+            rendered = self._render_multimodal_text(
+                transcript, response.tools, orig_req_body, fmt, add_generation_prompt=False
+            )
+            response.rendered_prefix_text = rendered.rstrip() if rendered else None
         if routes is not None:
             response.expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str)
         prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
