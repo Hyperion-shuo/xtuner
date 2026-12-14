@@ -178,7 +178,7 @@ class TestComposedJudgerUnit(unittest.TestCase):
             released = []
             settled = []
 
-            async def release_sessions(session_ids):
+            async def release_sessions(session_ids, *, discard=False):
                 released.extend(session_ids)
                 return session_ids
 
