@@ -90,7 +90,12 @@ class TrainBatch:
         model_cfg: TransformerConfig | BaseComposeConfig,
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
+        track_versions: bool = False,
     ) -> None:
+        # Borrow version lists only on the replica that observes the gathered pack.
+        self.versions = (
+            [(len(s.response_ids or []), s.response_model_steps) for s in states] if track_versions else None
+        )
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length
@@ -100,6 +105,11 @@ class TrainBatch:
         self._samples: list[TrainSample] = [
             self._build_sample(state, attrs["use_3d_position_ids"], teacher_adapter) for state in states
         ]
+
+    def pack_versions(self, pack: FullPack) -> list[tuple[int, int, list[int] | None]]:
+        """Return shifted lengths, response lengths and versions in the materialized order."""
+        assert self.versions is not None
+        return [(length, *self.versions[i]) for i, length in zip(pack.indices, pack.lengths, strict=True)]
 
     def materialize(self, indices: tuple[int, ...]) -> FullPack:
         """Concatenate one pack's CPU samples and tail-pad it to capacity.
@@ -329,6 +339,7 @@ class TrainBatch:
         """Release the local CPU samples; remote refs are owned by the
         trainer."""
         self._samples.clear()
+        self.versions = None
 
     def local_masked_token_count(self, packs: list[list[int]]) -> int:
         """Count trainable tokens of the given local packs before

@@ -114,6 +114,7 @@ class SandboxRuntimeConfig(BaseModel):
 
     harness: ma.HarnessSpec
     max_turns: int | None = 300
+    agent_idle_seconds: float | None = Field(default=900.0, gt=0)  # 暂停续写时仍由 Agent 总预算兜底。
     tool_user: str | None = None
     tool_env: dict[str, str] | None = None
     tool_env_command: tuple[str, ...] = ("env", "-0")

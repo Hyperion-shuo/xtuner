@@ -87,9 +87,24 @@ def prepare_generation_request(
         return body
     for key in ("temperature", "top_p", "top_k", "seed", "stop", "min_new_tokens", "max_completion_tokens"):
         body.pop(key, None)
-    body.update(
-        model=req.model.name, session_id=req.model.session_id, stream=False, max_tokens=resolve_max_tokens(req.model)
-    )
+    limit = resolve_max_tokens(req.model)
+    if req.model.respect_request_max_tokens:
+        cap = body.get("max_tokens", limit)
+        if type(cap) is not int or cap <= 0:
+            return Failure("PROTOCOL_UNSUPPORTED", "bridge", "max_tokens must be a positive integer")
+        limit = min(limit, cap)
+    if "xt_continuation" in body:
+        continuation = body["xt_continuation"]
+        if not (
+            req.model.allow_assistant_continuation
+            and protocol == "chat"
+            and isinstance(continuation, dict)
+            and set(continuation) == {"parent_id", "suffix"}
+            and all(isinstance(v, str) and v for v in continuation.values())
+        ):
+            return Failure("PROTOCOL_UNSUPPORTED", "bridge", "disabled or invalid assistant continuation")
+    sid = int(req.model.session_id) if req.model.integer_session_id else req.model.session_id
+    body.update(model=req.model.name, session_id=sid, stream=False, max_tokens=limit)
     upstream_protocol = "anthropic" if protocol == "anthropic" else "chat"
     error = apply_template(body, req.model.template, upstream_protocol)
     if error is not None:
@@ -346,6 +361,9 @@ class SessionBridge:
             if self.stop is not None and (self.protocol != "anthropic" or isinstance(self.stop, Failure)):
                 return self.stop
             body = prepare_generation_request(self.req, self.protocol, native_req, self.responses_history)
+            if isinstance(body, dict) and "xt_continuation" in body:
+                if body["xt_continuation"]["parent_id"] not in self.observed_request_ids:
+                    body = Failure("PROTOCOL_UNSUPPORTED", "bridge", "unknown parent request")
             if isinstance(body, Failure):
                 self.stop = body
                 return body

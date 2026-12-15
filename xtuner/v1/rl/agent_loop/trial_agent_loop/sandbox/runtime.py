@@ -1501,6 +1501,7 @@ class SandboxRuntime:
                 ),
                 command_seconds=self.budgets.command,
                 max_turns=self.max_turns,
+                idle_seconds=self.sandbox_cfg.agent_idle_seconds,
             ),
             tool_user=self.tool_user,
             tool_env=tool_environment,

@@ -1,4 +1,4 @@
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 import torch
 import torch.distributed as dist
@@ -274,7 +274,7 @@ class BaseRLLossContext(CELossContext):
                 setattr(kwargs, field, value.to(device))
 
     def compute_rollout_is(
-        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor
+        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor, *, observe: Callable | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         shifted_labels = self.loss_kwargs.shifted_labels
         rollout_logprobs = self.loss_kwargs.rollout_logprobs
@@ -300,6 +300,8 @@ class BaseRLLossContext(CELossContext):
                 response_mask=mask,
             )
         )
+        if observe is not None:
+            observe(old_logprobs, rollout_logprobs, mask, rollout_is_mask)
         if sp_mesh and sp_mesh.size() > 1:
             rollout_is_mask = sp_split(rollout_is_mask, sp_mesh, 1, 0)
             assert rollout_is_mask.size(1) == shifted_labels.size(1), (

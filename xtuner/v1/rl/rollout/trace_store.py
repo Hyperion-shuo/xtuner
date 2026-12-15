@@ -629,9 +629,7 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
-    def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
-        """Return one leased turn's sampled IDs and at most three preceding
-        context IDs."""
+    def _committed_terminal(self, session_id: str, request_id: str) -> TreeNode:
         trie = self.sessions.get(session_id)
         terminal = None
         stack = [trie.root] if trie is not None and request_id else []
@@ -656,6 +654,42 @@ class RolloutTraceStore:
         if terminal is None:
             raise ValueError("Expected one committed leased turn")
 
+        return terminal
+
+    def continuation_path(self, session_id: str, request_id: str, messages: list, tools: Any):
+        """Recover exact committed text-only segments, never re-tokenize sampled tokens."""
+        terminal = self._committed_terminal(session_id, request_id)
+        turn = terminal.value
+        last = turn.messages[-1]
+        if turn.messages[:-1] != messages or turn.tools != tools:
+            raise ValueError("Continuation history or tools differ from the parent request")
+        if (
+            turn.finish_reason != "length"
+            or not turn.token_ids
+            or turn.labels != turn.token_ids
+            or last.get("tool_calls")
+            or (last.get("content") or "").strip()
+            or not (last.get("reasoning_content") or last.get("reasoning"))
+        ):
+            raise ValueError("Parent must be a matching truncated reasoning turn")
+        segments = []
+        node = terminal
+        while node.parent is not None:
+            if not isinstance(node.value, TokenizedSegment) or node.value.image_data:
+                raise ValueError("Continuation requires a complete text path")
+            segments.append(node.value)
+            node = node.parent
+        segments.reverse()
+        return (
+            "".join(seg.text for seg in segments),
+            [t for seg in segments for t in seg.token_ids],
+            all(seg.expert_key is not None for seg in segments),
+        )
+
+    def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
+        """Return one leased turn's sampled IDs and at most three preceding
+        context IDs."""
+        terminal = self._committed_terminal(session_id, request_id)
         # 仅按已提交标签取真实输出。空回复的终点可能就是全掩码的 prompt 增量。
         turn = terminal.value
         labels = turn.labels

@@ -78,3 +78,13 @@ worker 成功输出只证明沙箱内执行已收口；模型会话结算、私�
 - `tests/rl/test_direct_session_contracts.py` 用真实 SessionServer/Store 验证三协议、模板开关、CLI 冲突和两轮实际输入/导出；`tests/rl/test_rollout_otel_smoke.py` 联通真实 CPU Ray、HTTP 沙箱、worker、SessionServer、Store 与 OTLP。
 
 CPU 模型端使用外部 HTTP 替身；真实 CLI/后端的部署兼容性需单独联调，不能由协议测试推断。
+
+## 逐请求长度与 assistant 续写
+
+ModelSettings 的三个布尔选项默认关闭。
+
+- `respect_request_max_tokens` 让 chat 请求的正整数 max_tokens 与实验上限取小。省略时使用实验上限。拒绝零、负数、布尔值和非整数。关闭时继续覆盖请求值。
+- `integer_session_id` 供要求整数 SID 的外部部署使用，传入十进制会话 ID。训练保持字符串 SID。
+- `allow_assistant_continuation` 允许 chat 请求带 `"xt_continuation":{"parent_id":"上次响应 ID","suffix":"追加文本"}`。训练同时开启 TrialAgentLoopConfig 和 RolloutConfig 的同名选项。保留父请求的 messages 和 tools，追加文本单独传递。Bridge 检查会话已观察到该响应，SessionServer 只接受同会话已提交、因 length 截断且只有思考的文本响应。无效请求失败，调用方负责处理。
+
+TraceStore 还原父路径的原始输入和采样 token，SessionServer 只编码 suffix，屏蔽其标签。两次采样分别保留各自的 ID、logprob、版本和路由。后续消息如何合并由调用方决定。此接口要求开启 trace，不能直接转发给外部 OpenAI 服务。

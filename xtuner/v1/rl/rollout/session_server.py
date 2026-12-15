@@ -66,7 +66,7 @@ FMT_OPENAI = "openai"
 FMT_ANTHROPIC = "anthropic"
 
 # Fields the SessionServer consumes locally and never forwards upstream.
-_SESSION_SERVER_ONLY_KEYS = {"session_id", "_xt_request_id", "_xt_model_step"}
+_SESSION_SERVER_ONLY_KEYS = {"session_id", "_xt_request_id", "_xt_model_step", "xt_continuation"}
 
 
 def _normalize_path(req_path: str) -> str:
@@ -501,6 +501,7 @@ class SessionServer:
     """
 
     supports_routed_experts_start_len: bool = False
+    allow_assistant_continuation: bool = False
     multimodal_trace_image_token_id: int | None = None
     request_gate: RequestGate | None = None
     defer_forward_timeouts: bool = False
@@ -522,6 +523,7 @@ class SessionServer:
         observation_dir: str | None = None,
         run_id: str | None = None,
         *,
+        allow_assistant_continuation: bool = False,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
     ):
@@ -540,6 +542,7 @@ class SessionServer:
         self.request_timeout = request_timeout
         self.read_bufsize = read_bufsize
         self.enable_return_routed_experts = enable_return_routed_experts
+        self.allow_assistant_continuation = allow_assistant_continuation
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.defer_forward_timeouts = defer_forward_timeouts
         # Cross-weight-update rollout servers are born closed: no request may observe version zero before the first publish.
@@ -601,6 +604,37 @@ class SessionServer:
         pos_b = rendered.find("__XTUNER_PROBE_B__")
         return 0 <= pos_a < pos_b
 
+    def _trace_history(self, messages: list[dict]) -> list[dict]:
+        """Use identical stop-word handling for parent storage and continuation lookup."""
+        messages = list(messages)
+        for idx, msg in enumerate(messages):
+            if isinstance(msg, dict) and "content" in msg:
+                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
+                if changed:
+                    messages[idx] = {**msg, "content": stripped}
+        return messages
+
+    async def _continuation(self, body, fmt):
+        spec = body["xt_continuation"]
+        if not (
+            self.allow_assistant_continuation
+            and fmt == FMT_OPENAI
+            and isinstance(spec, dict)
+            and set(spec) == {"parent_id", "suffix"}
+            and all(isinstance(v, str) and v for v in spec.values())
+        ):
+            raise _BadRequestError("Disabled or invalid assistant continuation")
+        try:
+            key, ids, routed = await self.store.continuation_path.remote(
+                body["session_id"], spec["parent_id"], self._trace_history(body["messages"]), body.get("tools")
+            )
+        except ValueError as exc:
+            raise _BadRequestError(str(exc)) from exc
+        suffix = self.tokenizer.encode(spec["suffix"], add_special_tokens=False)
+        if not suffix:
+            raise _BadRequestError("Empty assistant continuation suffix")
+        return key, ids, routed, suffix
+
     @observe_phase("model/prepare")
     async def on_request(
         self,
@@ -632,6 +666,18 @@ class SessionServer:
             matches ``fmt``; in trace mode it carries ``input_ids`` plus the
             ``return_*`` extension flags.
         """
+        if "xt_continuation" in req_body:
+            if not trace_enabled:
+                raise _BadRequestError("Continuation requires trace capture")
+            _, ids, routed, suffix = await self._continuation(req_body, fmt)
+            return self._build_worker_request(
+                req_body,
+                fmt=fmt,
+                routed_experts_prefix_len=len(ids) if routed else 0,
+                input_ids=ids + suffix,
+                messages=[],
+            )
+
         # Evaluate path: forward unchanged except for the legacy ``logprobs``
         # → ``return_logprob`` rename and stripping the SessionServer-only
         # ``session_id`` field.
@@ -803,12 +849,7 @@ class SessionServer:
             stripped_content, changed = _strip_stop_word(assistant_msg["content"], self.stop_word)
             if changed:
                 assistant_msg = {**assistant_msg, "content": stripped_content}
-        messages = list(messages)
-        for idx, msg in enumerate(messages):
-            if isinstance(msg, dict) and "content" in msg:
-                stripped, changed = _strip_stop_word(msg["content"], self.stop_word)
-                if changed:
-                    messages[idx] = {**msg, "content": stripped}
+        messages = self._trace_history(messages)
 
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
@@ -911,40 +952,61 @@ class SessionServer:
             await self.store.insert.remote(session_id, key=prompt_key + f"{edge}r/", value=response)
             return worker_resp
 
-        # Render OpenAI prompts for the prefix-cache key boundary.
-        old_prompt = self.tokenizer.apply_chat_template(
-            canonicalize_messages_for_chat_template(messages),
-            tools=tools,
-            add_generation_prompt=True,
-            tokenize=False,
-            **resolve_render_options(orig_req_body, fmt),
-        )
+        if "xt_continuation" in orig_req_body:
+            if lease is None:
+                raise ValueError("Continuation requires a request lease")
+            matched_prefix, ids, prefix_routed, delta_ids = await self._continuation(orig_req_body, fmt)
+            if forwarded_input_ids != ids + delta_ids:
+                raise ValueError("Continuation input changed before commit")
+            # 父请求已提交。用独立边保存 F、A，避免模板补全标签或将收尾当作下一轮的公共前缀。
+            delta_text = f"\x00{lease.request_id}:suffix/"
+            old_prompt = matched_prefix + delta_text
+            new_prompt = old_prompt + ("output/" if output_token_ids else "")
+            full_messages = [*messages, assistant_msg]
+            prefix_len = len(ids)
 
-        full_messages = [*messages, assistant_msg]
-        new_prompt = (
-            self.tokenizer.apply_chat_template(
-                canonicalize_messages_for_chat_template(full_messages),
+        else:
+            # Render OpenAI prompts for the prefix-cache key boundary.
+            old_prompt = self.tokenizer.apply_chat_template(
+                canonicalize_messages_for_chat_template(messages),
                 tools=tools,
-                add_generation_prompt=False,
+                add_generation_prompt=True,
                 tokenize=False,
                 **resolve_render_options(orig_req_body, fmt),
             )
-        ).rstrip()
-        # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.
-        # Rendered text defines cache boundaries; raw output IDs define the training trace.
-        # TODO: 增加每个模型的 stop_word 列表，并用列表匹配endswith xxx
-        if not new_prompt.startswith(old_prompt):
-            raise RuntimeError("SessionServer response template does not preserve the generation prompt prefix.")
 
-        # Re-derive the input delta the worker processed. on_request no longer
-        # persists it (that would leave a None-expert placeholder in the store),
-        # so recompute it from the current prefix and split the routed experts
-        # across (prefix, delta, response) using the same boundaries on_request
-        # used to build ``input_ids``.
-        matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
-        delta_text = old_prompt[len(matched_prefix) :]
-        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-        prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
+            full_messages = [*messages, assistant_msg]
+            if self.allow_assistant_continuation and lease and turn_finish == "length" and output_token_ids:
+                # 截断处没有闭合标签。独立的键避免后续渲染误命中一个已经闭合的 assistant。
+                new_prompt = old_prompt + f"\x00{lease.request_id}:truncated/"
+            else:
+                new_prompt = (
+                    self.tokenizer.apply_chat_template(
+                        canonicalize_messages_for_chat_template(full_messages),
+                        tools=tools,
+                        add_generation_prompt=False,
+                        tokenize=False,
+                        **resolve_render_options(orig_req_body, fmt),
+                    )
+                ).rstrip()
+                # Templates such as GLM's do not append tokenizer.eos_token to assistant turns.
+                # Rendered text defines cache boundaries; raw output IDs define the training trace.
+                # TODO: 增加每个模型的 stop_word 列表，并用列表匹配endswith xxx
+                if not new_prompt.startswith(old_prompt):
+                    raise RuntimeError(
+                        "SessionServer response template does not preserve the generation prompt prefix."
+                    )
+
+            # Re-derive the input delta the worker processed. on_request no longer
+            # persists it (that would leave a None-expert placeholder in the store),
+            # so recompute it from the current prefix and split the routed experts
+            # across (prefix, delta, response) using the same boundaries on_request
+            # used to build ``input_ids``.
+            matched_prefix, prefix_nodes = await self.store.search.remote(session_id, old_prompt, filter_none=True)
+            delta_text = old_prompt[len(matched_prefix) :]
+            delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+            prefix_len = sum(len(n.value.token_ids) for n in prefix_nodes)
+            prefix_routed = all(node.value.expert_key is not None for node in prefix_nodes)
         delta_len = len(delta_ids)
 
         delta_expert: Any = None
@@ -958,8 +1020,7 @@ class SessionServer:
         )
         if routes is not None:
             if routed_experts_start_len and (
-                routed_experts_start_len != routed_expert_row_count(prefix_len)
-                or not all(node.value.expert_key is not None for node in prefix_nodes)
+                routed_experts_start_len != routed_expert_row_count(prefix_len) or not prefix_routed
             ):
                 raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
             route_base = 0 if routed_experts_start_len else prefix_len
@@ -978,6 +1039,7 @@ class SessionServer:
         )
         multimodal_prefix_eligible = (
             lease is not None
+            and "xt_continuation" not in orig_req_body
             and self.multimodal_trace_image_token_id is not None
             and (routes is None or text_expert_layout is not None)
             and self._is_text_turn_multimodal_eligible(
@@ -2106,6 +2168,7 @@ class SessionServerActor:
         observation_dir: str | None = None,
         run_id: str | None = None,
         *,
+        allow_assistant_continuation: bool = False,
         client_max_size: int = DEFAULT_SESSION_HTTP_MAX_BODY_BYTES,
         multimodal_trace_image_token_id: int | None = None,
     ):
@@ -2116,6 +2179,7 @@ class SessionServerActor:
         self.port = port
         self.request_timeout = request_timeout
         self.enable_return_routed_experts = enable_return_routed_experts
+        self.allow_assistant_continuation = allow_assistant_continuation
         self.supports_routed_experts_start_len = supports_routed_experts_start_len
         self.defer_forward_timeouts = defer_forward_timeouts
         self.cross_weight_update_rollout = cross_weight_update_rollout
@@ -2140,6 +2204,7 @@ class SessionServerActor:
             request_timeout=self.request_timeout,
             enable_return_routed_experts=self.enable_return_routed_experts,
             supports_routed_experts_start_len=self.supports_routed_experts_start_len,
+            allow_assistant_continuation=self.allow_assistant_continuation,
             cross_weight_update_rollout=self.cross_weight_update_rollout,
             defer_forward_timeouts=self.defer_forward_timeouts,
             observation_dir=self.observation_dir,

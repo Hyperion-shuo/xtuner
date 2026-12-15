@@ -1,4 +1,8 @@
-"""Public Trie writes and observed exports preserve real sampling provenance."""
+"""Public Trie writes and observed exports preserve real sampling provenance.
+
+- TestAssistantContinuation
+  - test_continuation 验证已提交的父请求、真实输入、掩码和跨版本轨迹。
+"""
 
 from uuid import uuid4
 
@@ -450,3 +454,106 @@ def test_legacy_strict_and_partial_exports_share_the_same_trie(store):
     assert second["request_ids"] == ["first", "second"]
     assert second["response_model_steps"] == [1]
     assert ray.get(store.keys.remote("s")) == ["P", "PA", "PB"]
+
+
+class TestAssistantContinuation:
+    """验证同一会话内的原始采样、输入掩码和跨版本路由。"""
+
+    @pytest.mark.parametrize("finish,output", [("stop", [11, 12]), ("length", [13]), ("stop", [])])
+    def test_continuation(self, store, finish, output):
+        # 共享路径不能通过模板解码重建，跨 SID、未提交和不匹配父请求均失败。
+        import asyncio
+
+        from xtuner.v1.rl.rollout.request_gate import RequestLease
+        from xtuner.v1.rl.rollout.session_server import FMT_OPENAI, SessionServer
+
+        class Tokenizer:
+            def encode(self, text, add_special_tokens):
+                if text == "P":
+                    return [1, 2, 3, 4]
+                assert text == "close" and not add_special_tokens
+                return [9, 10]
+
+            def apply_chat_template(self, history, **kwargs):
+                assert history == messages and kwargs["add_generation_prompt"]
+                return "P"
+
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = Tokenizer()
+        server.store = store
+        server.stop_word = "<end>"
+        server.enable_return_routed_experts = True
+        server.supports_routed_experts_start_len = True
+        messages = [{"role": "user", "content": "prove"}]
+        parent = [*messages, {"role": "assistant", "reasoning_content": "truncated", "content": ""}]
+        body = dict(session_id="s", messages=messages, xt_continuation=dict(parent_id="r", suffix="close"))
+
+        async def scenario():
+            with pytest.raises(ValueError):
+                await server.on_request(body, FMT_OPENAI)
+            server.allow_assistant_continuation = True
+            initial = dict(session_id="s", messages=messages)
+            first = await server.on_request(initial, FMT_OPENAI)
+            assert first["input_ids"] == [1, 2, 3, 4]
+            sampled = [5, 6, 7, 8]
+            await server.on_response(
+                {
+                    "choices": [
+                        dict(
+                            message=parent[-1],
+                            finish_reason="length",
+                            output_ids=sampled,
+                            output_token_logprobs=[[-0.5, i] for i in sampled],
+                            routed_experts=np.array([0] * 3 + [1] * 4).reshape(7, 1, 1),
+                        )
+                    ]
+                },
+                FMT_OPENAI,
+                initial,
+                forwarded_input_ids=first["input_ids"],
+                lease=RequestLease("r", "s", 0, 3),
+            )
+            for bad in [
+                dict(session_id="other"),
+                dict(messages=[]),
+                dict(xt_continuation=dict(parent_id="none", suffix="close")),
+            ]:
+                with pytest.raises(ValueError):
+                    await server.on_request({**body, **bad}, FMT_OPENAI)
+            # 历史消息回传的停止符应与普通请求一样清理，不影响父请求匹配。
+            echoed = [{"role": "user", "content": "prove<end>"}]
+            request = await server.on_request({**body, "messages": echoed}, FMT_OPENAI)
+            assert echoed[0]["content"] == "prove<end>"
+            assert request["input_ids"] == list(range(1, 11))
+            assert "xt_continuation" not in request and request["routed_experts_start_len"] == 7
+            reply = {
+                "choices": [
+                    dict(
+                        message=dict(role="assistant", content=""),
+                        finish_reason=finish,
+                        output_ids=output,
+                        output_token_logprobs=[[-0.25, i] for i in output],
+                        routed_experts=np.full((2 + len(output), 1, 1), 2),
+                    )
+                ]
+            }
+            await server.on_response(
+                reply,
+                FMT_OPENAI,
+                body,
+                lease=RequestLease("a", "s", 1, 4),
+                forwarded_input_ids=request["input_ids"],
+                routed_experts_start_len=7,
+            )
+
+        asyncio.run(scenario())
+        (trace,) = ray.get(store.export_session.remote("s", ["r", "a"], require_routed_experts=True))
+        assert trace["input_ids"] == list(range(1, 11)) + output
+        assert trace["labels"] == [-100] * 4 + [5, 6, 7, 8, -100, -100] + output
+        assert trace["response_model_steps"] == [3] * 4 + [4] * (2 + len(output))
+        assert trace["logprobs"][4:8] == [-0.5] * 4
+        if output:
+            assert trace["logprobs"][-len(output) :] == [-0.25] * len(output)
+        assert np.concatenate(ray.get(trace["routed_experts"])).flatten().tolist() == [0] * 4 + [1] * 4 + [2] * (
+            2 + len(output)
+        )

@@ -38,3 +38,11 @@
   - **测公开行为，不测内部细节**：只通过公开 API 走真实代码路径；项目内模块尽量不 mock，仅对项目外依赖（网络、沙盒平台、第三方服务）做 mock。
   - **两级结构与中文注释**：按测试类别分 `Test*` 类，类 docstring 说明测试类别；文件顶部 docstring 按两级（一级 `TestClass`、二级 `test_*`）列出覆盖的行为测试；每个 `test_*` 开头加一行中文注释说明所测行为。
   - **精简用例与耗时控制**：只保留核心行为单测，面向内部实现的临时调试用例用完即删、不要提交；统计并打印各项单测耗时（如 `pytest --durations=0`），排查慢测瓶颈并及时优化。
+
+### 文本续写
+
+修改 mini_agent 的逐请求上限或 assistant 续写时，同步检查 [Bridge 协议](plugins/mini_agent/README.md)、TrialAgentLoop、RolloutConfig、SessionServer 和 TraceStore。保持默认关闭。运行 tests/plugins/mini_agent/test_bridge.py、tests/rl/test_trace_sessions_v3.py 和 tests/rl/test_session_server_multimodal.py。任务提示词由 Harness 提供。
+
+### Actor 陈旧度诊断
+
+修改训练版本分桶时同步检查 [诊断口径](xtuner/v1/rl/trainer/README.md) 和 tests/rl/test_staleness_metrics.py。沿用 replay 阈值，每个 TP × SP 副本组只贡献一份统计。

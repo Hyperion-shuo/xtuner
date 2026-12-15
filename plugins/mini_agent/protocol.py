@@ -77,6 +77,9 @@ class ModelSettings:
     sequence_limits: SequenceLimits
     template: dict[str, JsonScalar] = field(default_factory=dict)
     api_key_file: str | None = None
+    respect_request_max_tokens: bool = False
+    allow_assistant_continuation: bool = False
+    integer_session_id: bool = False
 
 
 @dataclass(frozen=True)

@@ -301,3 +301,7 @@ flowchart LR
 - 通过真实 HTTP 完成两次同文本独立采样和后续续接，不覆盖前一采样，不重放模型请求。原用例：`test_http_commits_distinct_generations_and_exports_the_observed_request_graph`。
 
 显式续接较早的同文本请求、祖先存储布局与内存收益须另行设计和测量；不由本轮恢复 Trie 的冒烟结果推断其已受支持。
+
+### 长暂停与文本续写
+
+SandboxRuntimeConfig.agent_idle_seconds 默认 900 秒。需要等待训练窗口的探针可以单独延长它，同时检查 agent、attempt、sandbox_ttl 等独立预算。TrialAgentLoopConfig 的 respect_request_max_tokens 和 allow_assistant_continuation 默认关闭，启用方式及请求格式见 [mini_agent 协议](../../../../../plugins/mini_agent/README.md)。

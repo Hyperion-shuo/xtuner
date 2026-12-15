@@ -347,6 +347,7 @@ class RolloutConfig(BaseModel):
             help="Timeout duration (in seconds) for SessionServer requests forwarded to rollout workers.",
         ),
     ] = 1200.0
+    allow_assistant_continuation: bool = False
     session_http_max_body_bytes: Annotated[
         PositiveBytes,
         Parameter(group=infer_group, help="Maximum request body size in bytes for the rollout session HTTP servers."),
@@ -870,6 +871,7 @@ class RolloutWorker(SingleAcceleratorWorker):
                 client_max_size=self.config.session_http_max_body_bytes,
                 enable_return_routed_experts=self.enable_return_routed_experts,
                 supports_routed_experts_start_len=self.supports_routed_experts_start_len,
+                allow_assistant_continuation=self.config.allow_assistant_continuation,
                 cross_weight_update_rollout=self.config.cross_weight_update_rollout,
                 # PyTorch offload drains the engine. A single entrypoint or affinity keeps a pending SID pinned.
                 defer_forward_timeouts=(

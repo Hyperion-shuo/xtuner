@@ -91,6 +91,8 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     model_name: str
     model_url: str
     model_api_key_file: str | None = None
+    respect_request_max_tokens: bool = False
+    allow_assistant_continuation: bool = False
     model_template: dict[str, str | int | float | bool | None] = {}
     work_dir: Path
     limits: SequenceLimits
@@ -181,6 +183,8 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     sampling=sampling_cfg,
                     sequence_limits=self.config.limits,
                     template=dict(self.config.model_template),
+                    respect_request_max_tokens=getattr(self.config, "respect_request_max_tokens", False),
+                    allow_assistant_continuation=getattr(self.config, "allow_assistant_continuation", False),
                     api_key_file=self.config.model_api_key_file,
                 ),
                 rollout_ctl=self.rollout_ctl,

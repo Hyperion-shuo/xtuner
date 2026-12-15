@@ -1,5 +1,8 @@
 """Real HTTP bridge requests; only the external model endpoint is substituted.
 
+- TestRequestControls
+  - test_limits_and_parent 逐请求上限、续写父请求及禁用工具。
+  - test_child_rejection 明确区分超长、模型故障和不存在的父响应。
 - TestAnthropicContextLimitRecovery
   - test_context_limit_allows_compact_and_continues_to_complete
   - test_unrecovered_context_limit_settles_with_or_without_history
@@ -902,5 +905,67 @@ class TestAnthropicContextLimitRecovery:
                 expected_code = "PROTOCOL_INVALID_JSON" if failure_kind == "invalid_json" else "MODEL_REQUEST_FAILED"
                 assert report.code == expected_code
                 assert bridge.observed_request_ids == ["msg_1"]
+
+        asyncio.run(scenario())
+
+
+class TestRequestControls:
+    """逐请求预算和续写独立控制。"""
+
+    def test_limits_and_parent(self):
+        # 实验默认覆盖请求上限。启用后拒绝非法预算并保留摘要禁用工具选项。
+        from dataclasses import replace
+
+        from mini_agent import Failure
+        from mini_agent.bridge import prepare_generation_request
+
+        req = request("http://localhost")
+        model = replace(req.model, sampling={}, sequence_limits=SequenceLimits(4096, 4096, 1024))
+        for enabled in (False, True):
+            cfg = replace(req, model=replace(model, respect_request_max_tokens=enabled))
+            for cap in (512, 1024, 2048):
+                body = prepare_generation_request(cfg, "chat", dict(max_tokens=cap, tool_choice="none"), {})
+                assert body["max_tokens"] == (min(cap, 1024) if enabled else 1024)
+                assert body["tool_choice"] == "none" and body["chat_template_kwargs"]["enable_thinking"]
+            assert prepare_generation_request(cfg, "chat", {}, {})["max_tokens"] == 1024
+        for bad in (None, False, 0, -1, 0.5, "5"):
+            assert isinstance(prepare_generation_request(cfg, "chat", dict(max_tokens=bad), {}), Failure)
+        assert isinstance(prepare_generation_request(cfg, "chat", dict(xt_continuation={}), {}), Failure)
+
+    @pytest.mark.parametrize("case", ["context", "outage", "unknown"])
+    def test_child_rejection(self, case):
+        # 父请求已经完成，子请求出错时不添加伪造响应，也不回退到普通请求。
+        from dataclasses import replace
+
+        from mini_agent import Failure
+
+        async def scenario():
+            calls = []
+
+            async def upstream(req):
+                calls.append(await req.json())
+                if len(calls) == 1:
+                    return web.json_response({"id": "r", "choices": [{"finish_reason": "length"}]})
+                assert calls[-1]["xt_continuation"] == {"parent_id": "r", "suffix": "close"}
+                if case == "context":
+                    return web.json_response({"error": "INPUT_LENGTH_ERROR"}, status=400)
+                return web.json_response({"error": "unavailable"}, status=503)
+
+            async with model_server(upstream) as url:
+                req = request(url)
+                req = replace(req, model=replace(req.model, allow_assistant_continuation=True))
+                async with SessionBridge(req, "chat") as bridge:
+                    await bridge.generate({"messages": []})
+                    parent = "missing" if case == "unknown" else "r"
+                    await bridge.generate(
+                        {"messages": [], "xt_continuation": {"parent_id": parent, "suffix": "close"}}
+                    )
+                    result = bridge.finalize_report(Failure("HARNESS_EXIT", "agent", "stopped"))
+                    assert bridge.observed_request_ids == ["r"]
+                    assert len(calls) == (1 if case == "unknown" else 2)
+                    if case == "context":
+                        assert result.terminal == "ContextLimit"
+                    else:
+                        assert result.code == ("MODEL_REQUEST_FAILED" if case == "outage" else "PROTOCOL_UNSUPPORTED")
 
         asyncio.run(scenario())

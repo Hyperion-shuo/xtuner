@@ -8,6 +8,7 @@ import os
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
@@ -32,6 +33,7 @@ from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_devic
 from ..rollout_is import merge_rollout_is_metrics
 from .role_worker import RoleContext, RoleWorker
 from .schedule import build_lr_scheduler
+from .staleness import StalenessMetrics
 from .train_batch import FullPack, TrainBatch, iter_cpu_packs, resolve_pack_refs
 
 
@@ -293,6 +295,8 @@ class ActorWorker(RoleWorker):
         grad_tokens: torch.Tensor | None = None
         all_rollout_is_metrics: list[dict[str, float]] = []
         all_mismatch_metrics: list[dict[str, float]] = []
+        bins = self.config.staleness_bins
+        metrics = StalenessMetrics(bins, batch.attrs["rollout_idx"], self.device) if bins else None
         snapshots: dict[tuple[int, ...], ActorSnapshot] = {}
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         pack_time_begin = time.perf_counter()
@@ -317,7 +321,12 @@ class ActorWorker(RoleWorker):
                 rollout_entropy_sum = (
                     rollout_entropy if rollout_entropy_sum is None else rollout_entropy_sum + rollout_entropy
                 )
-                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_ctx.seq_lens_q)
+                observe = None
+                if metrics is not None and batch.versions is not None:
+                    observe = partial(metrics.observe, batch.pack_versions(full_pack))
+                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(
+                    self.sp_mesh, seq_ctx.seq_lens_q, observe=observe
+                )
                 all_rollout_is_metrics.append(rollout_is_metrics)
                 all_mismatch_metrics.append(mismatch_metrics)
 
@@ -340,6 +349,8 @@ class ActorWorker(RoleWorker):
             worker_log_item["rollout_entropy"] = avg_rollout_entropy.item()
             logger_msg += f", avg rollout entropy: {avg_rollout_entropy:.4f}"
 
+        if metrics is not None:
+            worker_log_item["staleness_metrics"] = metrics.scalars()
         if all_mismatch_metrics:
             mismatch_metrics = merge_rollout_is_metrics(all_mismatch_metrics, self.device)
             if mismatch_metrics:

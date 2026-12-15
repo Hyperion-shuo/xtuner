@@ -384,6 +384,7 @@ class BaseRLTrainerConfig(BaseModel):
     advantage_estimator_config: BaseAdvantageConfig = Field(default_factory=GRPOAdvantageConfig)
     distillation_config: DistillationConfig | None = None
     sync_weights_interval: int = 1
+    enable_staleness_metrics: bool = False
 
     enable_evaluate: bool = True
     enable_initial_evaluate: bool = False
@@ -791,6 +792,16 @@ class BaseRLTrainer:
         cfg.train_worker_cfg.log_dir = log_dir
         cfg.train_worker_cfg.train_teacher_manager_config = self._distillation.train_teacher_manager_config
         cfg.train_worker_cfg.distillation_config = self._distillation_config
+        cfg.train_worker_cfg.staleness_bins = None
+        if cfg.enable_staleness_metrics:
+            from xtuner.v1.rl.trainer.staleness import bucket_counts
+
+            tasks = _iter_manager_tasks(cfg.agent_loop_manager_cfg)
+            if len(tasks) != 1 or not isinstance(tasks[0].produce_strategy_config, AsyncProduceStrategyConfig):
+                raise ValueError("Staleness metrics require one async rollout task")
+            bins = bucket_counts(tasks[0].produce_strategy_config, cfg.sync_weights_interval)
+            cfg.train_worker_cfg.staleness_bins = bins
+            self.logger.info(f"Staleness metrics: sequence 0..{bins[0] - 1}, token 0..{bins[1] - 1}")
         self._train_worker_cfg = cfg.train_worker_cfg
 
     def _init_rollout_config(self, cfg: BaseRLTrainerConfig, log_dir: Path) -> None:
@@ -1380,6 +1391,7 @@ class BaseRLTrainer:
             trajectory_str += "\n".join([f"- {k:<25}: {v:.4f}" for k, v in response_data_info.items()])
             worker_log_items = train_info["workers_log_item"]
             rank0_log_item = worker_log_items[0]
+            all_scalars.update(rank0_log_item.get("staleness_metrics", {}))
             rank0_rollout_is_metrics = rank0_log_item.get("rollout_is_metrics", {})
             rank0_mismatch_metrics = rank0_log_item.get("mismatch_metrics", {})
             rank0_rollout_entropy = rank0_log_item.get("rollout_entropy", 0.0)
