@@ -28,3 +28,7 @@
 DPPO 设置 `uses_loss_staleness=True`。每个 rank 为每条序列只保留一个最早版本对应的年龄，按 pack 顺序、SP 分片与标签同步切成 chunk。每次优化按实际 forward 的 current/rollout 计算 `staleness/{s}/dppo_masked_frac` 与 `dppo_div_mean`。分母为通过序列过滤的有效 token 数。空桶不输出。全局 `train_policy/dppo_*` 由 rank 0 输出一次，正负比例各自使用对应符号的分母，非有限值另计。DPPO 不输出 KPOP 或 CISPO clip 指标。
 
 `exp_tracker="jsonl+tensorboard"` 在同一 exp_tracking 目录按相同步号写入两种格式。原 `jsonl` 和 `tensorboard` 单写入口保持不变。
+
+## 共卡末步换权
+
+`RLColocateTrainerConfig.sync_weights_on_final_step` 默认关闭。末步无评估时，训练完成直接卸载模型。需要验证完整换权的 smoke 可显式开启，末步落在 `sync_weights_interval` 时保留请求屏障、执行权重回传，再由训练器统一关闭资源。该选项不触发评估，也不增加训练步数。

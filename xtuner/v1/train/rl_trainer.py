@@ -492,6 +492,8 @@ class RLColocateTrainerConfig(BaseRLTrainerConfig):
             configuration. Defaults to ``GRPOAdvantageConfig``.
         sync_weights_interval (int): Interval, in train steps, for syncing
             weights from training to rollout. Defaults to 1.
+        sync_weights_on_final_step (bool): Perform the scheduled final weight
+            sync even when evaluation is disabled. Defaults to False.
         enable_evaluate (bool): Whether to run evaluation. Defaults to True.
         enable_initial_evaluate (bool): Whether to evaluate before training.
             Defaults to False.
@@ -543,6 +545,7 @@ class RLColocateTrainerConfig(BaseRLTrainerConfig):
 
     agent_loop_manager_cfg: AgentLoopManagerConfig
     resources: AcceleratorResourcesConfig
+    sync_weights_on_final_step: bool = False
 
     @model_validator(mode="after")
     def _validate_cross_weight_update_rollout_strategy(self):
@@ -1675,6 +1678,7 @@ class RLColocateTrainer(BaseRLTrainer):
     # 共卡保留资源切换和权重同步流程；通用保存、日志在 BaseRLTrainer。
     def __init__(self, cfg: RLColocateTrainerConfig):
         self._init_common(cfg, meta_path=self._META_PATH, logger_tag="RLTrainer")
+        self._sync_weights_on_final_step = cfg.sync_weights_on_final_step
         self._num_workers = float(cfg.resources.num_workers)
         self._rollout_num_workers = float(cfg.resources.num_workers)
 
@@ -1840,8 +1844,7 @@ class RLColocateTrainer(BaseRLTrainer):
                     will_evaluate = self._is_eval_step(train_step)
                     is_final_rollout = (
                         not self._debug_rollout
-                        and train_step == self._total_train_steps
-                        and not will_evaluate
+                        and not self._needs_rollout_ready(train_step)
                         and self._rollout_config.cross_weight_update_rollout is not None
                     )
                     try:
@@ -1938,11 +1941,18 @@ class RLColocateTrainer(BaseRLTrainer):
         await self.rollout_controller.continue_generation.remote(model_step=model_step)
         return model_step
 
+    def _needs_rollout_ready(self, train_step: int) -> bool:
+        # 权重回传仍需要可用的请求屏障，不能提前关闭最后一轮的 rollout。
+        return (
+            train_step < self._total_train_steps
+            or self._is_eval_step(train_step)
+            or (self._sync_weights_on_final_step and train_step % self._sync_weights_interval == 0)
+        )
+
     async def _sync_weights_and_save(self, train_step: int, step_timer_dict: dict) -> bool:
         """保存后切回共卡 rollout 资源。"""
         should_sync_weights = train_step % self._sync_weights_interval == 0
-        will_evaluate = self._is_eval_step(train_step)
-        needs_rollout_ready = train_step < self._total_train_steps or will_evaluate
+        needs_rollout_ready = self._needs_rollout_ready(train_step)
         with timer("save_ckpt", step_timer_dict):
             await await_owned_operation(asyncio.to_thread(self.train_controller.offload, "optimizer"))
             await self._maybe_save_checkpoint(train_step)

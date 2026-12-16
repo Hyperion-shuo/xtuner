@@ -120,6 +120,7 @@ class TestRLColocateTrainer(unittest.TestCase):
         trainer._global_train_step = 0
         trainer.train_batch_size = 1
         trainer._sync_weights_interval = sync_weights_interval
+        trainer._sync_weights_on_final_step = False
         trainer._debug_rollout = False
         trainer._debug_rollout_dir = None
         trainer._debug_train = False

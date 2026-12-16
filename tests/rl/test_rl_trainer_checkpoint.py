@@ -14,6 +14,7 @@ Bad Tests:
 - RL trainer 能在 fit() 中保存 train state、AgentLoopManager state 和训练 worker checkpoint。
 - auto_resume=True 能从最新 checkpoint 恢复原 exp_dir 和 cur_step。
 - resume 后再次 fit() 只训练剩余 step，并继续写新的 checkpoint。
+- TestRLTrainerCheckpoint.test_colocate_final_sync 验证末步换权开关和换权间隔。
 """
 
 import json
@@ -191,6 +192,8 @@ class _FakeTrainController:
 
 
 class TestRLTrainerCheckpoint(unittest.TestCase):
+    """验证训练保存、恢复与共卡换权。"""
+
     def setUp(self):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.work_dir = Path(self.temp_dir.name) / "work_dir"
@@ -242,6 +245,7 @@ class TestRLTrainerCheckpoint(unittest.TestCase):
             patch("xtuner.v1.train.rl_trainer.AutoAcceleratorWorkers.build_placement_group", side_effect=build_pg),
             patch("xtuner.v1.train.rl_trainer.CPUResourceManager", _FakeCPUResourceManager),
             patch("xtuner.v1.train.rl_trainer.set_cpu_resource_manager", lambda manager: None),
+            patch("xtuner.v1.train.rl_trainer.get_store"),
             patch("xtuner.v1.train.rl_trainer.get_rollout_engine_version", return_value={}),
             patch("xtuner.v1.train.rl_trainer.ray.get", side_effect=lambda obj, timeout=None: obj),
             patch("xtuner.v1.train.rl_trainer.BaseRLTrainer._release_trace_sessions", return_value=set()),
@@ -408,6 +412,21 @@ class TestRLTrainerCheckpoint(unittest.TestCase):
             self.assertEqual(json.load(f), {"cur_step": step})
         with (checkpoint_path / MANAGER_STATE_PATH).open("r", encoding="utf-8") as f:
             self.assertEqual(json.load(f)["model_step"], step)
+
+    @unittest.skipUnless(QWEN3_4B_PATH, "QWEN3_4B_PATH is required for RL trainer checkpoint tests")
+    def test_colocate_final_sync(self):
+        # 未启用时末步卸载即可。显式启用后仍遵守换权间隔。
+        for enabled, interval, expected in ((False, 1, 1), (True, 1, 2), (True, 3, 0)):
+            with self.subTest(enabled=enabled, interval=interval), self._patched_runtime() as runtime:
+                cfg = self._build_colocate_config(total_train_steps=2, auto_resume=False)
+                cfg.work_dir = self.work_dir / f"sync-{enabled}-{interval}"
+                cfg.checkpoint_interval = None
+                cfg.sync_weights_interval = interval
+                if enabled:
+                    cfg.sync_weights_on_final_step = True
+                cfg.build().fit()
+                self.assertEqual(runtime.train_controllers[0].fit_steps, [1, 2])
+                self.assertEqual(runtime.train_controllers[0].update_weights_count, expected)
 
     @unittest.skipUnless(QWEN3_4B_PATH, "QWEN3_4B_PATH is required for RL trainer checkpoint tests")
     def test_colocate_save_and_auto_resume_continue_from_latest_checkpoint(self):
