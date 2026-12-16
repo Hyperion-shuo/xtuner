@@ -1,6 +1,9 @@
 """Runtime lifecycle through a real HTTP connection to an external platform
 double.
 
+- TestJudgeCreateRetry
+  - test_receipts
+  - test_stop_during_wait
 - TestJobPrivateDirs
   - test_job_private_dirs
   - test_trial_job_directory
@@ -2721,3 +2724,114 @@ class TestWaitReadyDiagnostics:
         assert isinstance(result, Failure) and result.code == "SANDBOX_NOT_READY"
         assert result.detail == 'hbox-failed: {"message": "killed", "reason": "OOMKilled"}'
         assert "server-secret-sat" not in result.detail
+
+
+class TestJudgeCreateRetry:
+    """通过真实 HTTP 回执验证按角色重试、所有权和清理。"""
+
+    @pytest.mark.parametrize(
+        "role,statuses,timeout",
+        [
+            ("judge", [429, 429, 200], 5),
+            ("judge", [429, 503], 5),
+            ("judge", [400], 5),
+            ("judge", [429], 0.001),
+            ("solver", [429], 5),
+        ],
+    )
+    def test_receipts(self, tmp_path, role, statuses, timeout):
+        from xtuner.v1.rl.observability import Observation, TrialObservation
+
+        async def scenario():
+            posts, deletes = [], []
+
+            async def platform(req):
+                if req.method == "POST":
+                    posts.append(await req.json())
+                    status = statuses[len(posts) - 1]
+                    return web.json_response({"id": "owned"} if status == 200 else {}, status=status)
+                if req.method == "DELETE":
+                    deletes.append(req.path)
+                    return web.Response(status=204)
+                if req.path.endswith("/ping"):
+                    return web.json_response({"ok": True})
+                return web.Response(status=404) if deletes else web.json_response({"state": "running"})
+
+            key = tmp_path / "key"
+            key.write_text("test-key")
+            journal = tmp_path / "observability"
+            obs = Observation(journal, {"run_id": "runtime", "session_id": "attempt-1"})
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    create_retry=dict(resource_name="judge", wait_timeout=timeout, initial_delay=0.01, max_delay=0.02),
+                )
+                with TrialObservation(obs):
+                    async with SandboxRuntime(cfg, context(tmp_path), ResourceSpec(cpus=1, memory_mb=64)) as sb:
+                        one, two = await asyncio.gather(*(sb.acquire(role, image="test") for _ in range(2)))
+                        assert one == two
+                        if statuses[-1] == 200:
+                            assert one.id == "owned"
+                            assert await sb.release(role) is None
+                        else:
+                            assert (
+                                one.code
+                                == {400: "CREATE_REJECTED", 503: "CREATE_FAILED", 429: "RESOURCE_RATE_LIMITED"}[
+                                    statuses[-1]
+                                ]
+                            )
+            assert len(posts) == len(statuses)
+            assert len(deletes) == int(statuses[-1] == 200)
+            cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+            assert len(cleanup["unresolved_creates"]) == int(statuses[-1] == 503)
+            events = [json.loads(line) for p in journal.glob("events.*") for line in p.read_text().splitlines()]
+            ops = {e["data"]["operation_id"] for e in events if e["event"] == "resource_create_finished"}
+            assert len(ops) == len(posts)
+            retries = [e["data"]["success"] for e in events if e["event"] == "resource_retry_finished"]
+            assert retries == ([statuses[-1] == 200] if role == "judge" and statuses[0] == 429 else [])
+
+        asyncio.run(scenario())
+
+    @pytest.mark.parametrize("stop", ["release", "cancel"])
+    def test_stop_during_wait(self, tmp_path, stop):
+        from xtuner.v1.rl.observability import Observation, TrialObservation
+
+        async def scenario():
+            calls = []
+
+            async def platform(req):
+                calls.append(req.method)
+                return web.json_response({}, status=429)
+
+            key = tmp_path / "key"
+            key.write_text("test-key")
+            journal = tmp_path / "observability"
+            obs = Observation(journal, {"run_id": "runtime", "session_id": "attempt-1"})
+            async with platform_server(platform) as url:
+                cfg = SandboxRuntimeConfig(
+                    endpoint=url,
+                    project="test",
+                    credential_file=str(key),
+                    harness=HarnessSpec("mini_swe"),
+                    create_retry=dict(resource_name="judge", wait_timeout=3600),
+                )
+                with TrialObservation(obs):
+                    async with SandboxRuntime(cfg, context(tmp_path), ResourceSpec(cpus=1, memory_mb=64)) as sb:
+                        task = asyncio.create_task(sb.acquire("judge", image="test"))
+                        while not any("resource_retry_started" in p.read_text() for p in journal.glob("events.*")):
+                            await asyncio.sleep(0.01)
+                        if stop == "release":
+                            assert await sb.release("judge") is None
+                            assert (await task).code == "RESOURCE_RATE_LIMITED"
+                        else:
+                            task.cancel()
+                            with pytest.raises(asyncio.CancelledError):
+                                await task
+            assert calls == ["POST"]
+            cleanup = json.loads((tmp_path / "cleanup.json").read_text())
+            assert not cleanup["unresolved_creates"] and not cleanup["errors"]
+
+        asyncio.run(asyncio.wait_for(scenario(), timeout=3))
