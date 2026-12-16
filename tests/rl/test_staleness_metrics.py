@@ -1,4 +1,5 @@
 """TestStalenessWriter
+test_sequence_veto：按原始样本区分序列拒绝与 token 掩码。
 test_packed_event：按重排后的 pack 及监督掩码写入实际 TensorBoard 事件。
 """
 
@@ -62,3 +63,24 @@ class TestStalenessWriter:
         event = events.Scalars("token_staleness/0/token_share")[0]
         assert event.step == 4
         torch.testing.assert_close(event.value, 2 / 3)
+
+    def test_sequence_veto(self):
+        # 两条序列共享同一桶，第二条全部拒绝且含无效值，第一条只拒绝一个 token。
+        stats = StalenessMetrics((3, 3), 1, "cpu")
+        x = torch.zeros(1, 5)
+        stats.observe(
+            [(3, 3, [0] * 3), (2, 2, [0] * 2)],
+            x,
+            x,
+            torch.ones_like(x, dtype=torch.bool),
+            torch.tensor([[0, 1, 1, 0, 0]]),
+            token_kept=torch.tensor([[0, 1, 1, 1, 1]]),
+            sequence_veto=torch.tensor([False, True]),
+            sequence_kl=torch.tensor([0.0, float("inf")]),
+        )
+        result = stats.scalars()
+        assert result["staleness/0/bkl_veto_fraction"] == 0.5
+        assert result["staleness/0/kpop_mask_fraction"] == 0.2
+        assert result["token_staleness/0/kpop_mask_fraction"] == 0.2
+        assert result["staleness/0/final_mask_fraction"] == 0.6
+        assert result["rollout_is/mismatch/rollout_is_veto_bernoulli_nonfinite_fraction"] == 0.5

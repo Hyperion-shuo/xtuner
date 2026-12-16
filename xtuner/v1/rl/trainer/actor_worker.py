@@ -296,7 +296,16 @@ class ActorWorker(RoleWorker):
         all_rollout_is_metrics: list[dict[str, float]] = []
         all_mismatch_metrics: list[dict[str, float]] = []
         bins = self.config.staleness_bins
-        metrics = StalenessMetrics(bins, batch.attrs["rollout_idx"], self.device) if bins else None
+        metrics = (
+            StalenessMetrics(
+                bins,
+                batch.attrs["rollout_idx"],
+                self.device,
+                kpop=not getattr(self.loss_cfg, "uses_loss_staleness", False),
+            )
+            if bins
+            else None
+        )
         snapshots: dict[tuple[int, ...], ActorSnapshot] = {}
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         pack_time_begin = time.perf_counter()
@@ -486,7 +495,7 @@ class ActorWorker(RoleWorker):
         cadence."""
         for step_indices in batch.plan.steps:
             packs = iter_cpu_packs(batch, step_indices, self._resolve_refs)
-            items = self._build_step_input(packs, snapshots_by_pack)
+            items = self._build_step_input(packs, snapshots_by_pack, batch)
             worker_log_item["train_metrics"].append(self._train_update(items))
             del items
 
@@ -504,6 +513,7 @@ class ActorWorker(RoleWorker):
         self,
         full_packs: Iterator[FullPack],
         snapshots_by_pack: dict[tuple[int, ...], ActorSnapshot],
+        batch: TrainBatch,
     ) -> list[ModelItem]:
         """Consume CPU packs lazily and calibrate one optimizer step's device
         inputs."""
@@ -524,6 +534,13 @@ class ActorWorker(RoleWorker):
             ]
             if snapshots_by_pack:
                 main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            if self.config.staleness_bins and getattr(self.loss_cfg, "uses_loss_staleness", False):
+                main_ctx.bind_sequence_ages(
+                    [batch.loss_ages[i] for i in pack.indices],
+                    pack.lengths,
+                    self.config.staleness_bins[0],
+                    self.sp_mesh,
+                )
             loss_ctx: dict[str, Any] = {"lm": main_ctx}
             if self.mtp_cfgs:
                 loss_ctx["mtp"] = mtp_ctxs

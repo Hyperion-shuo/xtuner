@@ -292,15 +292,18 @@ class BaseRLLossContext(CELossContext):
             mask = sp_gather(mask, sp_mesh, dim=1)
             mask = mask[:, : rollout_logprobs.size(1)]  # type: ignore
 
+        # 多阶段过滤可直接上报每个阶段的掩码，其他实现保持原有四参数回调。
+        staged = getattr(self.loss_cfg.rollout_is, "supports_mask_observer", False)
         rollout_is_weights, rollout_is_mask, mismatch_metrics, rollout_is_metrics = (
             self.loss_cfg.rollout_is.compute_rollout_importance_weights_and_metrics(
                 old_log_prob=old_logprobs,
                 rollout_log_prob=rollout_logprobs,
                 num_tokens=num_tokens,
                 response_mask=mask,
+                **({"observe": observe} if staged else {}),
             )
         )
-        if observe is not None:
+        if observe is not None and not staged:
             observe(old_logprobs, rollout_logprobs, mask, rollout_is_mask)
         if sp_mesh and sp_mesh.size() > 1:
             rollout_is_mask = sp_split(rollout_is_mask, sp_mesh, 1, 0)
@@ -317,6 +320,10 @@ class BaseRLLossContext(CELossContext):
         # Out-of-place update: the full source labels handed to build() are never mutated.
         self.loss_kwargs.shifted_labels = shifted_labels.masked_fill(~rollout_is_mask.bool(), self.loss_cfg.ignore_idx)
 
+        if staged:
+            # 被拒绝位置的 NaN 即使乘零仍会污染 CISPO 的 ratio 和梯度。
+            assert self.loss_kwargs.old_logprobs is not None
+            self.loss_kwargs.old_logprobs = self.loss_kwargs.old_logprobs.nan_to_num(nan=0, posinf=0, neginf=0)
         self.loss_kwargs.is_weights = rollout_is_weights
         return mismatch_metrics, rollout_is_metrics
 

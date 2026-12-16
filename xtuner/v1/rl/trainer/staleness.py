@@ -17,18 +17,22 @@ def bucket_counts(strategy, sync_interval: int) -> tuple[int, int]:
 class StalenessMetrics:
     """One actor step. Only one replica observes each gathered pack; all ranks reduce."""
 
-    def __init__(self, counts: tuple[int, int], train_step: int, device):
+    def __init__(self, counts: tuple[int, int], train_step: int, device, *, kpop=True):
+        self.kpop = kpop
         self.seq_bins, self.token_bins = counts
         self.version = train_step - 1
         # Columns: supervised, finite, K3 sum, IS sum, rejected, sequences, mixed.
-        self.sums = torch.zeros((sum(counts) + 6, 7), dtype=torch.float64, device=device)
+        # Extra sequence columns: BKL count, vetoed, invalid, finite KL sum, union-masked tokens.
+        self.sums = torch.zeros((sum(counts) + 6, 12), dtype=torch.float64, device=device)
 
     @torch.no_grad()
-    def observe(self, samples, old, rollout, mask, kept):
+    def observe(self, samples, old, rollout, mask, kept, *, token_kept=None, sequence_veto=None, sequence_kl=None):
         """Align response versions to the suffix of each independently shifted sample."""
         offset = 0
         token_bins = self.sums[self.seq_bins + 3 :]
-        for length, response_len, steps in samples:
+        if token_kept is None:
+            token_kept = kept
+        for i, (length, response_len, steps) in enumerate(samples):
             span = slice(offset, offset + length)
             offset += length
             valid = mask.flatten()[span]
@@ -57,12 +61,26 @@ class StalenessMetrics:
                     finite,
                     torch.expm1(d) - d,
                     d.clamp(-20, 20).exp() * finite,
-                    valid & ~kept.flatten()[span].bool(),
+                    valid & ~token_kept.flatten()[span].bool(),
                 )
             )
             sums = rows.sum(dim=1)
             self.sums[bucket, :5] += sums
-            self.sums[bucket, 5] += valid.any()
+            has_tokens = valid.any()
+            self.sums[bucket, 5] += has_tokens
+            if sequence_veto is not None:
+                # pack 尾部可能有独立的 padding 段，只遍历有版本记录的原始样本。
+                kl = sequence_kl[i]
+                finite_kl = torch.isfinite(kl)
+                self.sums[bucket, 7:] += torch.stack(
+                    (
+                        has_tokens,
+                        has_tokens & sequence_veto[i],
+                        has_tokens & ~finite_kl,
+                        torch.where(has_tokens & finite_kl, kl, 0.0).double(),
+                        (valid & ~kept.flatten()[span].bool()).sum(),
+                    )
+                )
             # 单版本轨迹直接复用序列和，省去长序列的逐 token 拷贝和原子累加。
             if bucket < self.token_bins and (response == bucket).all():
                 token_bins[bucket, :5] += sums
@@ -84,7 +102,8 @@ class StalenessMetrics:
         result = {}
         total = sum(row[0] for row in token)
         for name, table in (("staleness", seq), ("token_staleness", token)):
-            for idx, (n, finite, k3, ratio, rejected, count, _) in enumerate(table):
+            for idx, row in enumerate(table):
+                n, finite, k3, ratio, rejected, count, _, bkl_n, vetoed, _, _, masked = row
                 if idx >= len(table) - 3:
                     reason = ("unknown", "invalid", "overflow")[idx - len(table) + 3]
                     key = "seq_count" if name == "staleness" else "token_count"
@@ -94,15 +113,31 @@ class StalenessMetrics:
                 if name == "staleness":
                     result[prefix + "seq_count"] = count
                     result[prefix + "token_count"] = n
+                    if bkl_n:
+                        result[prefix + "bkl_veto_fraction"] = vetoed / bkl_n
+                        result[prefix + "final_mask_fraction"] = masked / n
                     if finite:
                         result[prefix + "is_mean"] = ratio / finite
                 else:
                     result[prefix + "token_share"] = n / total if total else 0.0
                 if finite:
                     result[prefix + "mismatch_k3_kl"] = k3 / finite
-                if n:
+                if n and self.kpop:
                     result[prefix + "kpop_mask_fraction"] = rejected / n
         sequences = sum(row[5] for row in seq[:-3])
         if sequences:
             result["staleness/mixed_version_seq_fraction"] = sum(row[6] for row in seq[:-3]) / sequences
+        # 包长不等，必须先跨所有桶及 rank 累加序列数，再计算拒绝率。
+        bkl_n, vetoed, invalid, kl_sum, masked = (sum(row[i] for row in seq) for i in range(7, 12))
+        if self.kpop and total:
+            result["train_policy/kpop_mask_fraction"] = sum(row[4] for row in seq) / total
+        result["rollout_is/supervised_tokens"] = total
+        result["rollout_is/accepted_tokens"] = total - sum(row[11] if row[7] else row[4] for row in seq)
+        if bkl_n:
+            prefix = "rollout_is/mismatch/rollout_is_veto_bernoulli_"
+            result[prefix + "fraction"] = vetoed / bkl_n
+            result[prefix + "nonfinite_fraction"] = invalid / bkl_n
+            if bkl_n > invalid:
+                result[prefix + "mean"] = kl_sum / (bkl_n - invalid)
+            result["rollout_is/mismatch/rollout_is_final_masked_fraction"] = masked / total
         return result

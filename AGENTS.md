@@ -50,3 +50,7 @@
 ### CISPO 训练指标
 
 调整 [Dual Clip 统计](xtuner/v1/rl/trainer/README.md#cispo-dual-clip) 时运行 `tests/rl/test_dual_clip_metrics.py`。先累加各分块和各 rank 的有效 token 计数，再计算比例，每次优化器更新只写一个全局值。
+
+多阶段 rollout IS 可声明 `supports_mask_observer=True` 并接收 `observe`。只在收到回调时上报 token 掩码、序列 veto 和平均 BKL，保留普通 IS 的回调行为。变更时按 [Actor 诊断](xtuner/v1/rl/trainer/README.md) 核对分子与分母。
+
+训练配置可选 `exp_tracker="jsonl+tensorboard"`。新增更新指标时验证 `tests/rl/test_global_update_writer.py`，只从 rank 0 输出已归约的全局值。按实际 loss 统计陈旧度的上下文通过 `uses_loss_staleness` 选择接收 pack 序列年龄。

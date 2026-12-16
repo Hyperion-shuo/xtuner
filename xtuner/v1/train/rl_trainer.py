@@ -73,7 +73,31 @@ from xtuner.v1.utils.memory_watch import log_memory_event
 PG_READY_TIMEOUT = 30
 RL_TRAINER_RAY_GET_TIMEOUT = 3600
 # 已跨 rank 归约的更新指标只从 rank 0 写一次，跳过各 worker 的副本和 step_avg。
-GLOBAL_UPDATE_TAGS = {"reduced_train_policy_dual_clip_frac": "train_policy/dual_clip_frac"}
+GLOBAL_UPDATE_TAGS = {
+    "reduced_train_policy_dual_clip_frac": "train_policy/dual_clip_frac",
+    **{
+        f"dppo_{key}": f"train_policy/dppo_{key}"
+        for key in (
+            "valid_count",
+            "kept_count",
+            "masked_frac",
+            "masked_frac_pos",
+            "masked_frac_neg",
+            "kept_frac",
+            "div_mean",
+            "div_max",
+            "nonfinite_count",
+        )
+    },
+}
+
+
+def global_update_tag(key: str) -> str | None:
+    if key.startswith("staleness/") and key.endswith(("/dppo_masked_frac", "/dppo_div_mean")):
+        return key
+    return GLOBAL_UPDATE_TAGS.get(key)
+
+
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 
@@ -406,7 +430,7 @@ class BaseRLTrainerConfig(BaseModel):
     debug_rollout_dir: Path | str | None = None
     debug_train: bool = False
     skip_checkpoint_validation: bool = False
-    exp_tracker: Literal["tensorboard", "jsonl"] = "tensorboard"
+    exp_tracker: Literal["tensorboard", "jsonl", "jsonl+tensorboard"] = "tensorboard"
     trace_config: TraceConfig = Field(default_factory=TraceConfig)
 
     @model_validator(mode="after")
@@ -496,7 +520,7 @@ class RLColocateTrainerConfig(BaseRLTrainerConfig):
             False.
         skip_checkpoint_validation (bool): Whether to skip checkpoint
             validation. Defaults to False.
-        exp_tracker (Literal["tensorboard", "jsonl"]): Experiment tracker type.
+        exp_tracker (Literal["tensorboard", "jsonl", "jsonl+tensorboard"]): Experiment tracker type.
             Defaults to "tensorboard".
         resources (AcceleratorResourcesConfig): Shared accelerator resources
             used by both training and rollout workers.
@@ -594,7 +618,7 @@ class RLDisaggregatedTrainerConfig(BaseRLTrainerConfig):
             False.
         skip_checkpoint_validation (bool): Whether to skip checkpoint
             validation. Defaults to False.
-        exp_tracker (Literal["tensorboard", "jsonl"]): Experiment tracker type.
+        exp_tracker (Literal["tensorboard", "jsonl", "jsonl+tensorboard"]): Experiment tracker type.
             Defaults to "tensorboard".
         train_resources (AcceleratorResourcesConfig): Accelerator resources for
             training workers.
@@ -1409,7 +1433,7 @@ class BaseRLTrainer:
                 mini_batch_metrics: dict[str, List[float]] = {}
                 for mini_batch_log in log_item["train_metrics"]:
                     for k, v in mini_batch_log.items():
-                        if k in GLOBAL_UPDATE_TAGS:
+                        if global_update_tag(k):
                             continue
                         mini_batch_metrics.setdefault(k, []).append(cast(float, v))
 
@@ -1423,6 +1447,21 @@ class BaseRLTrainer:
 
             all_scalars.update(self._distillation.metric_scalars(rank0_log_item["train_metrics"]))
 
+            # rollout IS 已排除的 token 不再进入策略掩码的分母，不能直接相加两种比例。
+            updates = rank0_log_item["train_metrics"]
+            supervised = all_scalars.get("rollout_is/supervised_tokens", 0)
+            if supervised and len(updates) == 1:
+                accepted = all_scalars["rollout_is/accepted_tokens"]
+                update = updates[0]
+                if "dppo_kept_count" in update:
+                    kept = update["dppo_kept_count"]
+                elif "reduced_train_policy_dual_clip_frac" in update:
+                    kept = round(accepted * (1 - update["reduced_train_policy_dual_clip_frac"]))
+                else:
+                    kept = None
+                if kept is not None:
+                    all_scalars["train_policy/kept_tokens"] = kept
+                    all_scalars["train_policy/final_mask_fraction"] = 1 - kept / supervised
             self._log_mini_batch_metrics(train_info["workers_log_item"])
 
         if eval_info:
@@ -1619,9 +1658,9 @@ class BaseRLTrainer:
 
                 metrics = {}
                 for key, value in mini_batch_log.items():
-                    if key in GLOBAL_UPDATE_TAGS:
+                    if tag := global_update_tag(key):
                         if worker_idx == 0:
-                            metrics[GLOBAL_UPDATE_TAGS[key]] = float(value)
+                            metrics[tag] = float(value)
                     else:
                         metrics[f"train_metrics/worker_{worker_idx}/{key}"] = float(value)
                 self._exp_tracker.add_scalars(tag_scalar_dict=metrics, global_step=current_global_step)

@@ -91,11 +91,24 @@ class TrainBatch:
         teacher_loss_keys: list[str],
         distillation_config: DistillationConfig | None,
         track_versions: bool = False,
+        loss_age_bins: int = 0,
     ) -> None:
         # Borrow version lists only on the replica that observes the gathered pack.
         self.versions = (
             [(len(s.response_ids or []), s.response_model_steps) for s in states] if track_versions else None
         )
+        # SP 各分片需要本地 token 的序列桶，仅保存每条样本的一个整数。
+        self.loss_ages = []
+        if loss_age_bins:
+            version = attrs["rollout_idx"] - 1
+            for state in states:
+                steps = state.response_model_steps
+                age = loss_age_bins
+                if steps is not None and len(steps) and len(steps) == len(state.response_ids or []):
+                    versions = np.asarray(steps, dtype=np.int64)
+                    if versions.min() >= 0 and versions.max() <= version:
+                        age = min(version - int(versions.min()), loss_age_bins)
+                self.loss_ages.append(age)
         self.plan = rank_plan
         self.attrs = attrs
         self.pack_max_length = pack_max_length

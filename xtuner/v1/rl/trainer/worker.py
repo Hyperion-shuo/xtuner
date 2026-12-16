@@ -360,6 +360,11 @@ class TrainingWorker(SingleAcceleratorWorker):
             model_cfg=self.config.model_cfg,
             teacher_loss_keys=self.actor.teacher_loss_keys(),
             # Controller 按连续的 TP × SP rank 分配同一份 pack，聚合前只保留一份版本。
+            loss_age_bins=(
+                self.config.staleness_bins[0]
+                if self.config.staleness_bins and getattr(self.config.loss_cfg, "uses_loss_staleness", False)
+                else 0
+            ),
             track_versions=self.config.staleness_bins is not None and self.rank % self.get_data_replicate_size() == 0,
             distillation_config=self.config.distillation_config,
         )
