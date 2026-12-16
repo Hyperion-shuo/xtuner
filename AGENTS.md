@@ -46,3 +46,7 @@
 ### Actor 陈旧度诊断
 
 修改训练版本分桶时同步检查 [诊断口径](xtuner/v1/rl/trainer/README.md) 和 tests/rl/test_staleness_metrics.py。沿用 replay 阈值，每个 TP × SP 副本组只贡献一份统计。
+
+### CISPO 训练指标
+
+调整 [Dual Clip 统计](xtuner/v1/rl/trainer/README.md#cispo-dual-clip) 时运行 `tests/rl/test_dual_clip_metrics.py`。先累加各分块和各 rank 的有效 token 计数，再计算比例，每次优化器更新只写一个全局值。

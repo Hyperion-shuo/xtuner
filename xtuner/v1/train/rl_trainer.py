@@ -72,6 +72,8 @@ from xtuner.v1.utils.memory_watch import log_memory_event
 # TODO: Move DEVICE to `xtuner.utils.device`
 PG_READY_TIMEOUT = 30
 RL_TRAINER_RAY_GET_TIMEOUT = 3600
+# 已跨 rank 归约的更新指标只从 rank 0 写一次，跳过各 worker 的副本和 step_avg。
+GLOBAL_UPDATE_TAGS = {"reduced_train_policy_dual_clip_frac": "train_policy/dual_clip_frac"}
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 
@@ -1407,6 +1409,8 @@ class BaseRLTrainer:
                 mini_batch_metrics: dict[str, List[float]] = {}
                 for mini_batch_log in log_item["train_metrics"]:
                     for k, v in mini_batch_log.items():
+                        if k in GLOBAL_UPDATE_TAGS:
+                            continue
                         mini_batch_metrics.setdefault(k, []).append(cast(float, v))
 
                 for key, value in mini_batch_metrics.items():
@@ -1613,12 +1617,14 @@ class BaseRLTrainer:
                     break
                 current_global_step = train_start_step + step_idx
 
-                metrics: dict[str, Any] = dict(mini_batch_log)
-
-                self._exp_tracker.add_scalars(
-                    tag_scalar_dict={f"train_metrics/worker_{worker_idx}/{k}": float(v) for k, v in metrics.items()},
-                    global_step=current_global_step,
-                )
+                metrics = {}
+                for key, value in mini_batch_log.items():
+                    if key in GLOBAL_UPDATE_TAGS:
+                        if worker_idx == 0:
+                            metrics[GLOBAL_UPDATE_TAGS[key]] = float(value)
+                    else:
+                        metrics[f"train_metrics/worker_{worker_idx}/{key}"] = float(value)
+                self._exp_tracker.add_scalars(tag_scalar_dict=metrics, global_step=current_global_step)
         self._global_train_step += len(workers_log_item[0]["train_metrics"])
 
 

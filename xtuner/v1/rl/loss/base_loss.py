@@ -337,6 +337,8 @@ def finalize_train_policy_metrics(extra_info_dict: dict[str, Any], device: str |
     ]
     if has_clip_count:
         sum_keys.extend(["reduced_train_policy_clip_low_count", "reduced_train_policy_clip_high_count"])
+    if "reduced_train_policy_dual_clip_count" in extra_info_dict:
+        sum_keys.append("reduced_train_policy_dual_clip_count")
     max_keys = ("reduced_train_policy_ratio_max",)
     min_keys = ("reduced_train_policy_ratio_min",)
 
@@ -364,6 +366,8 @@ def finalize_train_policy_metrics(extra_info_dict: dict[str, Any], device: str |
                 "reduced_train_policy_clip_frac_high": "reduced_train_policy_clip_high_count",
             }
         )
+    if "reduced_train_policy_dual_clip_count" in train_policy_values:
+        output_keys["reduced_train_policy_dual_clip_frac"] = "reduced_train_policy_dual_clip_count"
     for output_key, sum_key in output_keys.items():
         extra_info_dict[output_key] = train_policy_values[sum_key] / valid_count if valid_count > 0 else 0.0
 

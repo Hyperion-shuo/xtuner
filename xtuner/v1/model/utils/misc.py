@@ -105,6 +105,7 @@ class ModelForwardExtraLogInfo(dict):
             "reduced_train_policy_ratio_abs_dev_sum",
             "reduced_train_policy_clip_low_count",
             "reduced_train_policy_clip_high_count",
+            "reduced_train_policy_dual_clip_count",
             "reduced_train_policy_kl1_sum",
             "reduced_train_policy_kl3_sum",
             "reduced_train_policy_valid_count",

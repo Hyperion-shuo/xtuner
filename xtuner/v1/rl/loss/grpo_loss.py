@@ -193,6 +193,10 @@ class GRPOLossContext(BaseRLLossContext):
             clip_high_mask = ratio > 1 + cliprange_high
             extra_info["reduced_train_policy_clip_low_count"] = (clip_low_mask & valid_mask).float().sum()
             extra_info["reduced_train_policy_clip_high_count"] = (clip_high_mask & valid_mask).float().sum()
+        if self.loss_cfg.policy_loss_cfg.get("log_dual_clip_frac", False):
+            # CISPO 对正负优势都使用严格大于阈值的掩码，分母与普通 clip 指标一致。
+            dual_clip_mask = ratio > self.loss_cfg.policy_loss_cfg["clip_ratio_c"]
+            extra_info["reduced_train_policy_dual_clip_count"] = (dual_clip_mask & valid_mask).float().sum()
 
         if self.loss_cfg.use_kl_loss:
             ref_logprobs = loss_kwargs.ref_logprobs

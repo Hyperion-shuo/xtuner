@@ -7,3 +7,9 @@
 - `staleness/mixed_version_seq_fraction` 统计版本有效的序列中有多个监督版本的比例。忽略标签和 padding 不进入 token 统计。
 
 年龄为训练步号减模型版本再减一。桶数使用 replay 的过期阈值，随 max_staleness 和 sync_weights_interval 更新。显式设置 max_token_staleness 时 token 桶数另取两种阈值的较小值。unknown、invalid、overflow 分别记录缺失、错误和超限。空桶只写计数和占比。
+
+## CISPO Dual Clip
+
+对使用 `ratio > clip_ratio_c` 屏蔽 token 的 CISPO，在 `GRPOLossConfig.policy_loss_cfg` 中显式设置 `clip_ratio_c` 和 `log_dual_clip_frac=True` 即可开启统计，默认关闭。优化器每次更新由 rank 0 写入一次 `train_policy/dual_clip_frac`，范围为 0–1。
+
+分母与普通 clip 比例相同，统计 rollout IS 过滤后所有标签有效的 token。分子统计其中新旧训练策略概率比严格超过阈值的 token，包含正负优势。全局有效 token 数为零时记 0。该比例与 `clip_frac_high` 有重叠。
