@@ -6,6 +6,7 @@ import asyncio
 import hashlib
 import json
 import logging
+import random
 import re
 import secrets
 import shlex
@@ -123,6 +124,7 @@ class _CreateEntry:
     release_task: asyncio.Task[Failure | None] | None = None
     confirmed_release: ReleaseReceipt | None = None
     ready_cancelled_for_release: bool = False
+    stop_retry: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
     handoff: asyncio.Event = field(default_factory=asyncio.Event, repr=False)
 
 
@@ -306,7 +308,7 @@ class SandboxRuntime:
         return tuple({volume.mount_path: volume for volume in merged}.values())
 
     async def _acquire_one(self, entry: _CreateEntry) -> ResourceHandle | Failure:
-        created = await self._create_and_record_receipt(entry)
+        created = await self._create_with_retry(entry)
         if isinstance(created, Failure):
             return created
         sid, url = created
@@ -317,6 +319,54 @@ class SandboxRuntime:
         if isinstance(err := await self.client.wait_ready(handle, timeout=ready_budget), Failure):
             return err
         return await self._bootstrap_compose_and_policy(handle, entry)
+
+    async def _create_with_retry(self, entry: _CreateEntry) -> tuple[str, str] | Failure:
+        created = await self._create_and_record_receipt(entry)
+        policy = self.sandbox_cfg.create_retry
+        if not policy or entry.name != policy.resource_name:
+            return created
+        if not isinstance(created, Failure) or created.code != "RESOURCE_RATE_LIMITED":
+            return created
+
+        # 同一 acquire 任务持有重试。只有明确拒绝才允许新 POST，未知回执必须交给清理流程。
+        loop = asyncio.get_running_loop()
+        start = loop.time()
+        deadline = start + policy.wait_timeout
+        delay = min(policy.initial_delay, policy.max_delay)
+        observation = current_observation()
+        if observation:
+            observation.emit("resource_retry_started", resource_name=entry.name)
+        try:
+            while isinstance(created, Failure) and created.code == "RESOURCE_RATE_LIMITED":
+                if self._close_task or entry.release_task or entry.stop_retry.is_set():
+                    break
+                remaining = deadline - loop.time()
+                if remaining <= 0:
+                    break
+                pause = min(remaining, random.uniform(0.8 * delay, delay))
+                try:
+                    await asyncio.wait_for(entry.stop_retry.wait(), timeout=pause)
+                    break
+                except TimeoutError:
+                    pass
+                if loop.time() >= deadline or self._close_task or entry.release_task or entry.stop_retry.is_set():
+                    break
+                # Publish a fresh operation before yielding so release/cleanup waits for this POST.
+                entry.op_id = uuid4().hex
+                entry.receipt = "UNKNOWN"
+                entry.handoff.clear()
+                entry.policy_http_status = None
+                created = await self._create_and_record_receipt(entry)
+                delay = min(2 * delay, policy.max_delay)
+            return created
+        finally:
+            if observation:
+                observation.emit(
+                    "resource_retry_finished",
+                    resource_name=entry.name,
+                    duration_s=loop.time() - start,
+                    success=isinstance(entry.receipt, _Known),
+                )
 
     async def _create_and_record_receipt(self, entry: _CreateEntry) -> tuple[str, str] | Failure:
         observation, spec = current_observation(), entry.spec
@@ -404,6 +454,8 @@ class SandboxRuntime:
 
     async def release(self, name: str) -> Failure | None:
         entry = self._creates.get(name)
+        if entry is not None:
+            entry.stop_retry.set()
         if entry is None or entry.confirmed_release is not None or entry.receipt == "REJECTED":
             return None
         if entry.release_task is None:

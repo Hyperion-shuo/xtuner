@@ -90,11 +90,23 @@ class PackageMirrorSpec(BaseModel):
     skip_when_offline: bool = True
 
 
+class CreateRetryConfig(BaseModel):
+    """Opt in one logical sandbox to retry explicitly rejected create requests."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+
+    resource_name: str = Field(min_length=1)
+    wait_timeout: float = Field(gt=0)
+    initial_delay: float = Field(default=15, gt=0)
+    max_delay: float = Field(default=120, gt=0)
+
+
 class SandboxRuntimeConfig(BaseModel):
     """统一沙盒运行时配置（取代旧 SandboxConfig），集中承载全部 SandboxRuntime 专属参数。"""
 
     model_config = ConfigDict(extra="forbid", frozen=True, arbitrary_types_allowed=True)
 
+    create_retry: CreateRetryConfig | None = None
     backend: Literal["opensandbox", "env_gateway"] = "opensandbox"
     platform: Literal["dbox", "hbox"] = "dbox"
     runtime_class_name: RuntimeClassName = "sysbox-runc"
