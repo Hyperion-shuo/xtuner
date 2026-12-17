@@ -222,6 +222,7 @@ class WorkerLogItem(TypedDict):
     mismatch_metrics: NotRequired[dict[str, float]]
     rollout_is_metrics: NotRequired[dict[str, float]]
     staleness_metrics: NotRequired[dict[str, float]]
+    retained_tokens: NotRequired[tuple[int, list[int]]]
     train_metrics: list[WorkerTrainLogItem]
     sft_train_metrics: NotRequired[dict[str, float]]
     packing_conversion_time_s: NotRequired[float]

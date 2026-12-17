@@ -4,7 +4,9 @@ from typing import Any, cast
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
+from pydantic import PrivateAttr
 
+from xtuner.v1.loss.utils import sp_split
 from xtuner.v1.utils import get_logger
 
 from ..utils import gather_logprobs
@@ -56,6 +58,23 @@ class GRPOLossConfig(BaseRLLossConfig):
         )
     """
 
+    track_session_retention: bool = False
+    _retained: torch.Tensor | None = PrivateAttr(default=None)
+
+    def start_retention(self, sample_count: int, device: torch.device | str) -> None:
+        # 最后一格专门接收 pack 和 SP 的 padding。
+        self._retained = torch.zeros(sample_count + 1, dtype=torch.long, device=device)
+
+    def collect_retention(self, indices: torch.Tensor, keep: torch.Tensor) -> None:
+        assert self._retained is not None
+        self._retained.scatter_add_(0, indices.flatten(), keep.flatten().long())
+
+    def finish_retention(self) -> list[int]:
+        assert self._retained is not None
+        counts = self._retained[:-1].tolist()
+        self._retained = None
+        return counts
+
     @property
     def loss_ctx_cls(self) -> type["GRPOLossContext"]:
         return GRPOLossContext
@@ -77,7 +96,7 @@ class GRPOLossKwargs(BaseRLLossKwargs):
         kl_loss_weight (torch.Tensor | None): Weights for each token in the KL loss computation, if used.
     """
 
-    pass
+    retention_indices: torch.Tensor | None = None
 
 
 class GRPOLossContext(BaseRLLossContext):
@@ -90,6 +109,19 @@ class GRPOLossContext(BaseRLLossContext):
 
     loss_cfg: GRPOLossConfig
     loss_kwargs: GRPOLossKwargs
+
+    def bind_retention(self, indices, lengths, padding_index, sp_mesh):
+        """Align local sample IDs with the exact SP and loss chunk boundaries."""
+        labels = self.loss_kwargs.shifted_labels
+        width = labels.size(1) * (sp_mesh.size() if sp_mesh is not None else 1)
+        ids = torch.full((1, width), padding_index, dtype=torch.long)
+        offset = 0
+        for index, length in zip(indices, lengths, strict=True):
+            ids[:, offset : offset + length] = index
+            offset += length
+        if sp_mesh is not None and sp_mesh.size() > 1:
+            ids = sp_split(ids, sp_mesh, 1, padding_index)
+        self.loss_kwargs.retention_indices = ids.to(labels.device)
 
     def __init__(self, loss_cfg: GRPOLossConfig, loss_kwargs: GRPOLossKwargs):
         super().__init__(loss_cfg, loss_kwargs)
@@ -193,10 +225,16 @@ class GRPOLossContext(BaseRLLossContext):
             clip_high_mask = ratio > 1 + cliprange_high
             extra_info["reduced_train_policy_clip_low_count"] = (clip_low_mask & valid_mask).float().sum()
             extra_info["reduced_train_policy_clip_high_count"] = (clip_high_mask & valid_mask).float().sum()
+        dual_clip_mask = None
         if self.loss_cfg.policy_loss_cfg.get("log_dual_clip_frac", False):
             # CISPO 对正负优势都使用严格大于阈值的掩码，分母与普通 clip 指标一致。
             dual_clip_mask = ratio > self.loss_cfg.policy_loss_cfg["clip_ratio_c"]
             extra_info["reduced_train_policy_dual_clip_count"] = (dual_clip_mask & valid_mask).float().sum()
+        if loss_kwargs.retention_indices is not None:
+            kept = valid_mask & policy_loss_weight.ne(0)
+            if dual_clip_mask is not None:
+                kept &= ~dual_clip_mask
+            self.loss_cfg.collect_retention(loss_kwargs.retention_indices, kept)
 
         if self.loss_cfg.use_kl_loss:
             ref_logprobs = loss_kwargs.ref_logprobs

@@ -1,6 +1,6 @@
 """TestDualClipMetrics
-    test_chunked_mask：严格阈值、忽略标签、原有指标与梯度
-    test_distributed：不同 rank 的有效 token 数不等时按全局计数归约
+test_chunked_mask：严格阈值、忽略标签、原有指标与梯度
+test_distributed：不同 rank 的有效 token 数不等时按全局计数归约
 """
 
 import pytest
@@ -10,7 +10,7 @@ import torch.distributed as dist
 from xtuner.v1.rl.loss import GRPOLossConfig
 
 
-def run_update(labels, *, enabled=True, threshold=3.0):
+def run_update(labels, *, enabled=True, threshold=3.0, expected=None):
     policy = dict(loss_type="mask_pg", cliprange_low=0.2, cliprange_high=0.28, clip_ratio_c=threshold)
     if enabled:
         policy["log_dual_clip_frac"] = True
@@ -23,9 +23,14 @@ def run_update(labels, *, enabled=True, threshold=3.0):
         advantages=torch.tensor([[1.0, -1.0, -1.0, 1.0, 1.0, 1.0]]),
     )
     ctx = cfg.build(data, device="cpu")
+    if expected is not None:
+        cfg.start_retention(2, "cpu")
+        ctx.bind_retention((0, 1), (3, 2), 2, None)
     ctx.build_batches([ctx])
     loss, (_, info) = ctx.forward(hidden, torch.eye(2))
     loss.backward()
+    if expected is not None:
+        assert cfg.finish_retention() == expected
     return cfg.finalize_metrics(info.get(), "cpu"), loss.detach(), hidden.grad
 
 
@@ -45,7 +50,7 @@ class TestDualClipMetrics:
     def test_chunked_mask(self):
         # 正负优势各命中一次，等于阈值和被忽略的位置都不计入分子。
         labels = [0, 0, 0, 0, 0, -100]
-        metrics, loss, grad = run_update(labels)
+        metrics, loss, grad = run_update(labels, expected=[1, 2])
         baseline, old_loss, old_grad = run_update(labels, enabled=False)
         assert metrics.pop("reduced_train_policy_dual_clip_frac") == pytest.approx(2 / 5)
         assert metrics == baseline

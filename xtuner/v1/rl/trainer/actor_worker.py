@@ -493,12 +493,17 @@ class ActorWorker(RoleWorker):
     ) -> WorkerLogItem:
         """Run every policy update, then the SFT tail at its configured
         cadence."""
+        track_retention = getattr(self.loss_cfg, "track_session_retention", False)
+        if track_retention:
+            self.loss_cfg.start_retention(len(batch.plan.global_indices), self.device)
         for step_indices in batch.plan.steps:
             packs = iter_cpu_packs(batch, step_indices, self._resolve_refs)
             items = self._build_step_input(packs, snapshots_by_pack, batch)
             worker_log_item["train_metrics"].append(self._train_update(items))
             del items
 
+        if track_retention:
+            worker_log_item["retained_tokens"] = (self.sp_mesh.get_local_rank(), self.loss_cfg.finish_retention())
         self._rollout_step += 1
         if self._sft_dataloader is not None and self._rollout_step % self._rollout_steps_per_sft == 0:
             train_step_info = self._fit_sft()
@@ -534,6 +539,8 @@ class ActorWorker(RoleWorker):
             ]
             if snapshots_by_pack:
                 main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            if getattr(self.loss_cfg, "track_session_retention", False):
+                main_ctx.bind_retention(pack.indices, pack.lengths, len(batch.plan.global_indices), self.sp_mesh)
             if self.config.staleness_bins and getattr(self.loss_cfg, "uses_loss_staleness", False):
                 main_ctx.bind_sequence_ages(
                     [batch.loss_ages[i] for i in pack.indices],

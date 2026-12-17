@@ -32,3 +32,13 @@ DPPO 设置 `uses_loss_staleness=True`。每个 rank 为每条序列只保留一
 ## 共卡末步换权
 
 `RLColocateTrainerConfig.sync_weights_on_final_step` 默认关闭。末步无评估时，训练完成直接卸载模型。需要验证完整换权的 smoke 可显式开启，末步落在 `sync_weights_interval` 时保留请求屏障、执行权重回传，再由训练器统一关闭资源。该选项不触发评估，也不增加训练步数。
+
+## 会话与分组保留率
+
+`GRPOLossConfig.track_session_retention` 默认关闭。用于按 0/1 二元奖励分组的 GRPO。Goedel 的 CISPO 同时启用 `log_dual_clip_frac`，DPPO 由自定义 loss 传入实际 TV 掩码。其他自定义 loss 若有额外屏蔽条件，需要在 `collect_retention` 传入最终掩码。
+
+Actor 按 pack 内的样本顺序绑定分段索引，与标签一起按 SP 和 chunk 切分。每个分段只带回有效监督 token 数，padding 不计。Controller 先合并 SP 分片并去除 TP 副本，再按打包前的组和 session 合并所有分段。每个训练批次只写一次 `train_policy/`。
+
+- `session_retained_ratio` 和 `session_fully_masked_ratio` 分别统计至少保留一个监督 token 和全部屏蔽的会话比例。
+- `group_retained_ratio` 统计至少保留一个会话的组占比。`group_both_rewards_retained_ratio` 要求判对和判错两类都仍有监督 token。
+- `positive_token_retained_ratio` 和 `negative_token_retained_ratio` 分别以判对和判错会话在 rollout IS 前的监督 token 为分母。分子要求标签有效、策略权重非零且通过策略掩码。没有该类监督 token 时不写该点。保留量不代表梯度大小。

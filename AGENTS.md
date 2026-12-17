@@ -60,3 +60,5 @@ SessionServer 的普通文本查树使用 [search_text](xtuner/v1/rl/rollout/REA
 训练配置可选 `exp_tracker="jsonl+tensorboard"`。新增更新指标时验证 `tests/rl/test_global_update_writer.py`，只从 rank 0 输出已归约的全局值。按实际 loss 统计陈旧度的上下文通过 `uses_loss_staleness` 选择接收 pack 序列年龄。
 
 共卡末步无评估时默认直接卸载。调整 `sync_weights_on_final_step` 时，同时验证末轮请求屏障和保存后的换权分支，运行 `tests/rl/test_rl_trainer_checkpoint.py`。
+
+启用 `GRPOLossConfig.track_session_retention` 时，按 [Actor 诊断](xtuner/v1/rl/trainer/README.md#会话与分组保留率) 合并实际策略掩码。修改后运行 `tests/rl/test_session_retention.py` 和 `tests/rl/test_dual_clip_metrics.py`。
