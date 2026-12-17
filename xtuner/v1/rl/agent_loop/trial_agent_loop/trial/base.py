@@ -196,6 +196,7 @@ class TrialResult:
     score: float
     terminal: TrialTerminal = "Complete"
     observed_request_ids: list[str] | None = None  # None 表示使用服务端提交顺序（如 Harbor 直连）。
+    masked_request_ids: tuple[str, ...] = ()  # Keep tokens in context but exclude their loss.
 
 
 class Trial(ABC):

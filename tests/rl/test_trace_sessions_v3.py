@@ -210,6 +210,13 @@ def test_branch_export_claims_shared_ancestor_loss_once_and_trims_unobserved_lea
     assert sorted(label for trace in traces for label in trace["labels"] if label != -100) == [21, 22, 24]
     assert stats["observed_generated_tokens"] == stats["supervised_tokens"] == 3
     assert stats["dropped_generated_tokens"] == 0
+    masked, counts = ray.get(store.export_session.remote("s", masked_request_ids=["root"], return_stats=True))
+    assert counts["masked_request_tokens"] == counts["dropped_generated_tokens"] == 1
+    assert counts["supervised_tokens"] == 2
+    for part in masked:
+        original = next(t for t in traces if t["request_ids"] == part["request_ids"])
+        assert part == {**original, "labels": [-100, -100, -100, original["input_ids"][-1]]}
+    assert isinstance(ray.get(store.export_session.remote("s", masked_request_ids=["unknown"])), Failure)
     trimmed = ray.get(store.export_session.remote("s", ["root", "left"]))
     assert len(trimmed) == 1
     assert trimmed[0]["request_ids"] == ["root", "left"]

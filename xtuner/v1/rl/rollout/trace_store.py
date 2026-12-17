@@ -1,7 +1,7 @@
 import time
 from bisect import bisect_right
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
+from typing import Any, Dict, List, Literal, NotRequired, Optional, Sequence, Tuple, TypedDict
 
 import ray
 from pydantic import BaseModel, ConfigDict, Field
@@ -478,6 +478,7 @@ class TraceExportStats(TypedDict):
     dropped_generated_tokens: int
     rollback_dropped_tokens: int
     unpromoted_ancestor_tokens: int
+    masked_request_tokens: NotRequired[int]
     rollback_dropped_request_ids: list[str]
     unpromoted_ancestor_request_ids: list[str]
 
@@ -501,6 +502,7 @@ class RolloutTraceStore:
         enable_last_assistant_rollback: bool = False,
         require_routed_experts: bool = False,
         return_stats: bool = False,
+        masked_request_ids: Sequence[str] = (),
     ):
         """Return the exported traces, or (traces, stats) when requested.
 
@@ -536,6 +538,9 @@ class RolloutTraceStore:
             selected = {rid: records[rid] for rid in observed_request_ids}
         else:
             selected = records
+        masked = set(masked_request_ids)
+        if not masked <= selected.keys():
+            return Failure("TRACE_INCOMPLETE", "trace", "loss mask references an unobserved request")
         if not selected:
             return Failure("TRACE_INCOMPLETE", "trace", "empty observed session")
 
@@ -580,6 +585,7 @@ class RolloutTraceStore:
         leaves.sort(key=lambda rid: depths[rid], reverse=True)
         claimed: set[int] = set()
         exported = []
+        masked_tokens = 0
         for rid in leaves:
             text, terminal = selected[rid]
             expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
@@ -593,7 +599,10 @@ class RolloutTraceStore:
             offset = 0
             for node in reversed(path):
                 size = len(node.value.token_ids)
-                if id(node) in claimed:
+                shared = id(node) in claimed
+                if shared or node.value.request_id in masked:
+                    if not shared and return_stats:
+                        masked_tokens += size - trace["labels"][offset : offset + size].count(-100)
                     trace["labels"][offset : offset + size] = [-100] * size
                 offset += size
             # Claim actual shared nodes, not request IDs: another branch may
@@ -624,7 +633,9 @@ class RolloutTraceStore:
         supervised = sum(len(trace["labels"]) - trace["labels"].count(-100) for trace in exported)
         rollback = sum(uncovered.get(rid, 0) for rid in rollback_ids)
         unpromoted = sum(uncovered[rid] for rid in ancestor_ids)
-        assert observed == supervised + rollback + unpromoted, "Observed response tokens must be fully accounted for"
+        assert observed == supervised + rollback + unpromoted + masked_tokens, (
+            "Observed response tokens must be fully accounted for"
+        )
         stats: TraceExportStats = {
             "observed_generated_tokens": observed,
             "supervised_tokens": supervised,
@@ -634,6 +645,8 @@ class RolloutTraceStore:
             "rollback_dropped_request_ids": rollback_ids,
             "unpromoted_ancestor_request_ids": ancestor_ids,
         }
+        if masked:
+            stats["masked_request_tokens"] = masked_tokens
         return exported, stats
 
     def get_or_create(self, session_id: str) -> Trie:

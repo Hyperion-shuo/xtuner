@@ -311,6 +311,9 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
                     require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
+                    masked_request_ids=()
+                    if isinstance(execution_outcome, Failure)
+                    else execution_outcome.masked_request_ids,
                 )
                 if isinstance(result, tuple):
                     exported, session.stats = result
