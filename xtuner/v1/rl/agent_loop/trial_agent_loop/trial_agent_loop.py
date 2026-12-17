@@ -84,6 +84,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     timeout_reward: float = Field(default=0.0, allow_inf_nan=False)
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
+    mask_truncated_turns: bool = False  # Goedel can continue a length-truncated parent.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
@@ -311,6 +312,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
                     require_routed_experts=self.require_routed_experts,
                     return_stats=observation is not None,
+                    mask_truncated_turns=self.config.mask_truncated_turns,
                     masked_request_ids=()
                     if isinstance(execution_outcome, Failure)
                     else execution_outcome.masked_request_ids,

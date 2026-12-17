@@ -18,6 +18,16 @@ _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
+def slice_delta_after_prefix(prompt_text: str, matched_prefix: str | int, shared_stop_text: str = "") -> str:
+    offset = matched_prefix if isinstance(matched_prefix, int) else len(matched_prefix)
+    delta = prompt_text[offset:]
+    if shared_stop_text and delta:
+        stripped = delta.lstrip("\n")
+        if stripped.startswith(shared_stop_text):
+            return stripped[len(shared_stop_text) :]
+    return delta
+
+
 def _matches_multimodal_prefix_contract(
     seg: "TokenizedSegment | TextPrefix", message_keys: list[str] | None, tools: Any = None
 ) -> bool:
@@ -260,6 +270,9 @@ class TokenizedSegment(BaseModel):
     messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
     tools: Any = Field(default=None, repr=False)
     finish_reason: Literal["stop", "length"] | None = None
+    # Trailing special stop token text only when turn finished with "stop" and
+    # the template key does not already end with it; "" otherwise.
+    shared_stop_text: str = ""
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -283,6 +296,7 @@ class TextPrefix:
     token_count: int
     routed: bool
     token_ids: list[int]
+    shared_stop_text: str = ""
     multimodal_eligible: bool = True
     expert_layout: tuple[int, int, str] | None = None
     has_terminal: bool = False
@@ -396,6 +410,7 @@ class Trie:
         segments = [node.value for node in nodes]
         result = TextPrefix(
             matched_chars=len(prefix),
+            shared_stop_text=segments[-1].shared_stop_text if segments else "",
             segment_count=len(segments),
             token_count=sum(len(seg.token_ids) for seg in segments),
             routed=all(seg.expert_key is not None for seg in segments),
@@ -479,6 +494,7 @@ class TraceExportStats(TypedDict):
     rollback_dropped_tokens: int
     unpromoted_ancestor_tokens: int
     masked_request_tokens: NotRequired[int]
+    truncated_masked_tokens: NotRequired[int]
     rollback_dropped_request_ids: list[str]
     unpromoted_ancestor_request_ids: list[str]
 
@@ -503,6 +519,7 @@ class RolloutTraceStore:
         require_routed_experts: bool = False,
         return_stats: bool = False,
         masked_request_ids: Sequence[str] = (),
+        mask_truncated_turns: bool = False,
     ):
         """Return the exported traces, or (traces, stats) when requested.
 
@@ -585,7 +602,7 @@ class RolloutTraceStore:
         leaves.sort(key=lambda rid: depths[rid], reverse=True)
         claimed: set[int] = set()
         exported = []
-        masked_tokens = 0
+        masked_tokens = truncated_tokens = 0
         for rid in leaves:
             text, terminal = selected[rid]
             expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
@@ -600,9 +617,16 @@ class RolloutTraceStore:
             for node in reversed(path):
                 size = len(node.value.token_ids)
                 shared = id(node) in claimed
-                if shared or node.value.request_id in masked:
+                explicit = node.value.request_id in masked
+                truncated = mask_truncated_turns and node.value.finish_reason == "length"
+                if shared or explicit or truncated:
                     if not shared and return_stats:
-                        masked_tokens += size - trace["labels"][offset : offset + size].count(-100)
+                        removed = size - trace["labels"][offset : offset + size].count(-100)
+                        # Attribute overlapping masks only once, to the explicit request mask.
+                        if explicit:
+                            masked_tokens += removed
+                        else:
+                            truncated_tokens += removed
                     trace["labels"][offset : offset + size] = [-100] * size
                 offset += size
             # Claim actual shared nodes, not request IDs: another branch may
@@ -633,7 +657,7 @@ class RolloutTraceStore:
         supervised = sum(len(trace["labels"]) - trace["labels"].count(-100) for trace in exported)
         rollback = sum(uncovered.get(rid, 0) for rid in rollback_ids)
         unpromoted = sum(uncovered[rid] for rid in ancestor_ids)
-        assert observed == supervised + rollback + unpromoted + masked_tokens, (
+        assert observed == supervised + rollback + unpromoted + masked_tokens + truncated_tokens, (
             "Observed response tokens must be fully accounted for"
         )
         stats: TraceExportStats = {
@@ -647,6 +671,8 @@ class RolloutTraceStore:
         }
         if masked:
             stats["masked_request_tokens"] = masked_tokens
+        if mask_truncated_turns:
+            stats["truncated_masked_tokens"] = truncated_tokens
         return exported, stats
 
     def get_or_create(self, session_id: str) -> Trie:
@@ -826,12 +852,17 @@ class RolloutTraceStore:
         image_keys: list[str],
         message_keys: list[str],
         tools: Any = None,
-    ) -> tuple[str, list[int], int, bool]:
+    ) -> tuple[str, list[int], int, bool, str]:
         """Find the longest committed prefix by rendered prompt text, image
-        keys, and message keys for multimodal TITO."""
+        keys, and message keys for multimodal TITO.
+
+        Returns ``(rendered_prefix, token_ids, image_count, prefix_expert_ready,
+        shared_stop_text)``, where ``shared_stop_text`` is the leaf segment's
+        unrendered trailing stop token text (or ``""`` when none applies).
+        """
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
-            return "", [], 0, False
+            return "", [], 0, False, ""
         matches: dict[int, tuple[str, TreeNode, int] | None] = {}
         stack = [(k, n, 0) for k, n in trie.root.children.items()]
         while stack:
@@ -856,7 +887,7 @@ class RolloutTraceStore:
             stack.extend((key + edge, child, img_end) for edge, child in node.children.items())
         best = max(((plen, val) for plen, val in matches.items() if val is not None), default=None)
         if best is None:
-            return "", [], 0, False
+            return "", [], 0, False, ""
         rendered, leaf, img_count = best[1]
         segs: list[TokenizedSegment] = []
         cur: TreeNode | None = leaf
@@ -868,7 +899,13 @@ class RolloutTraceStore:
         prefix_expert_ready = all(s.expert_key is not None for s in segs) and not _has_unrendered_committed_descendant(
             leaf
         )
-        return rendered, [tok for s in segs for tok in s.token_ids], img_count, prefix_expert_ready
+        return (
+            rendered,
+            [tok for s in segs for tok in s.token_ids],
+            img_count,
+            prefix_expert_ready,
+            segs[-1].shared_stop_text,
+        )
 
     def search_text(self, session_id: str, text: str, mode: TextLookup) -> TextPrefix:
         return self.get_or_create(session_id).search_text(text, mode)

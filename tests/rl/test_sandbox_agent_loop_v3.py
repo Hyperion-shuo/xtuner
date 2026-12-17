@@ -680,7 +680,9 @@ def test_export_session_forwards_require_routed_experts():
 
     loop = TrialAgentLoop.__new__(TrialAgentLoop)
     loop.require_routed_experts = True
-    loop.config = SimpleNamespace(mode="train", train_on_timeout=False, enable_last_assistant_rollback=False)
+    loop.config = SimpleNamespace(
+        mode="train", train_on_timeout=False, enable_last_assistant_rollback=False, mask_truncated_turns=False
+    )
     remote = AsyncMock(return_value=[])
     loop.trace_store = SimpleNamespace(export_session=SimpleNamespace(remote=remote))
     ctx = SimpleNamespace(session_id="sid")
@@ -689,3 +691,7 @@ def test_export_session_forwards_require_routed_experts():
     result = asyncio.run(loop._export_trace_session(TrialResult(0.0, observed_request_ids=[]), ctx, session))
     assert result == []
     assert remote.await_args.kwargs["require_routed_experts"] is True
+    assert remote.await_args.kwargs["mask_truncated_turns"] is False
+    loop.config.mask_truncated_turns = True
+    asyncio.run(loop._export_trace_session(TrialResult(0.0, observed_request_ids=[]), ctx, session))
+    assert remote.await_args.kwargs["mask_truncated_turns"] is True
