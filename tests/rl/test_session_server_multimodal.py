@@ -984,13 +984,7 @@ def test_multimodal_prefix_stream_turns_commit_delta_images(prefix_server):
 
 
 
-def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_anthropic(prefix_server):
-    """Regression test for GLM-5.3 multimodal multi-turn TITO prefix reuse."""
-    from xtuner.v1.rl.rollout.multimodal import collapse_image_token_runs
-    from xtuner.v1.rl.rollout.session_server import FMT_ANTHROPIC, FMT_OPENAI, _anthropic_request_to_openai
-
-    assert collapse_image_token_runs([10, 99, 99, 99, 11, 99, 99, 12], 99) == ([10, 99, 11, 99, 12], 2)
-
+def drift_tokenizer():
     IMG_ID = 99
     OBS_ID = 77
     VOCAB = {"<|image|>": IMG_ID, "<|observation|>": OBS_ID}
@@ -1044,8 +1038,21 @@ def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_ant
             rev = {v: k for k, v in VOCAB.items()}
             return "".join(rev.get(x, chr(x - 1000) if x >= 1000 else "") for x in ids)
 
+    return DriftTokenizer()
+
+
+@pytest.mark.parametrize("text_first", [False, True], ids=["image_first", "text_to_image"])
+def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_anthropic(prefix_server, text_first):
+    """Keep sampled tokens through tool messages, including the first image of a text-only session."""
+    from xtuner.v1.rl.rollout.multimodal import collapse_image_token_runs
+    from xtuner.v1.rl.rollout.session_server import _anthropic_request_to_openai, _MultimodalSelection
+
+    assert collapse_image_token_runs([10, 99, 99, 99, 11, 99, 99, 12], 99) == ([10, 99, 11, 99, 12], 2)
+    IMG_ID = 99
+    OBS_ID = 77
     obj = prefix_server
-    obj.tokenizer = DriftTokenizer()
+    obj.supports_routed_experts_start_len = True
+    obj.tokenizer = drift_tokenizer()
     obj.stop_word = "<|endoftext|>"
     obj.multimodal_trace_image_token_id = IMG_ID
     obj.enable_return_routed_experts = True
@@ -1055,16 +1062,18 @@ def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_ant
         expanded = []
         for t in raw_ids:
             if t == IMG_ID:
-                expanded.extend([IMG_ID, IMG_ID, IMG_ID])
+                expanded.extend([IMG_ID] if text_first else [IMG_ID] * 3)
             else:
                 expanded.append(t)
         return expanded
 
     def run_turn(req_body, fmt, rid, turn_idx):
-        worker_req = asyncio.run(obj.on_request(req_body, fmt))
+        selection = _MultimodalSelection()
+        worker_req = asyncio.run(obj.on_request(req_body, fmt, selection=selection))
+        assert "selection" not in worker_req and "text_history_key" not in worker_req
         if worker_req.get("input_ids") is not None:
             assert worker_req["messages"] == []
-            prompt_ids = expand_images(worker_req["input_ids"], len(worker_req["image_data"]))
+            prompt_ids = expand_images(worker_req["input_ids"], len(worker_req.get("image_data", [])))
         else:
             msgs = worker_req["messages"]
             if fmt == FMT_ANTHROPIC:
@@ -1119,14 +1128,24 @@ def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_ant
                     }
                 ],
             }
-        asyncio.run(obj.on_response(resp, fmt, req_body, lease=SimpleNamespace(request_id=rid, model_step=1)))
+        asyncio.run(
+            obj.on_response(
+                resp,
+                fmt,
+                req_body,
+                lease=SimpleNamespace(request_id=rid, model_step=turn_idx),
+                selection=selection,
+                forwarded_input_ids=worker_req.get("input_ids"),
+            )
+        )
         return worker_req, resp
 
     red, blue, green = image_uri("red"), image_uri("blue"), image_uri("green")
 
     # 1) OpenAI 3-turn multimodal TITO
     sid_oai = "mm-tito-oai"
-    req = {**request([red]), "session_id": sid_oai}
+    initial_images = [] if text_first else [red]
+    req = {**request(initial_images), "session_id": sid_oai}
     w1, r1 = run_turn(req, FMT_OPENAI, "oai-1", 1)
     req["messages"].extend([
         r1["choices"][0]["message"],
@@ -1139,20 +1158,49 @@ def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_ant
     ])
     w3, r3 = run_turn(req, FMT_OPENAI, "oai-3", 3)
 
-    assert "input_ids" not in w1
-    assert w2["messages"] == [] and w2["image_data"] == [red, blue]
-    assert w3["messages"] == [] and w3["image_data"] == [red, blue, green]
+    assert ("input_ids" in w1) == text_first
+    assert w2["messages"] == [] and w2["image_data"] == [*initial_images, blue]
+    assert w3["messages"] == [] and w3["image_data"] == [*initial_images, blue, green]
     assert [OBS_ID, OBS_ID] not in [w2["input_ids"][i : i + 2] for i in range(len(w2["input_ids"]) - 1)]
 
     branches = ray.get(obj.store.export_session.remote(sid_oai, ["oai-1", "oai-2", "oai-3"]))
     assert len(branches) == 1, f"Expected 1 merged OpenAI segment, got {len(branches)}"
     assert branches[0]["request_ids"] == ["oai-1", "oai-2", "oai-3"]
-    assert branches[0]["image_data"] == [red, blue, green]
+    assert branches[0]["image_data"] == [*initial_images, blue, green]
+    if text_first:
+        assert branches[0]["image_data_in_response"]
+        _check_text_to_image_export(branches[0], [r1, r2, r3])
+        # 改写同一次工具调用及回执的 ID 后，模板仍相同，但不能复用原文本父节点或后续图文分支。
+        edited = json.loads(json.dumps(req))
+        edited["messages"][1]["tool_calls"][0]["id"] = "edited"
+        edited["messages"][2]["tool_call_id"] = "edited"
+        selection = _MultimodalSelection()
+        forwarded = asyncio.run(obj.on_request(edited, FMT_OPENAI, selection=selection))
+        assert "input_ids" not in forwarded
+        asyncio.run(
+            obj.on_response(
+                r3,
+                FMT_OPENAI,
+                edited,
+                lease=SimpleNamespace(request_id="edited", model_step=4),
+                selection=selection,
+            )
+        )
+        [fresh] = ray.get(obj.store.export_session.remote(sid_oai, ["edited"]))
+        assert fresh["request_ids"] == ["edited"]
+        assert fresh["prompt_ids"] == r3["prompt_token_ids"]
+        incomplete = ray.get(obj.store.export_session.remote(sid_oai, ["oai-2", "oai-3"]))
+        assert incomplete.code == "TRACE_INCOMPLETE"
     assert ray.get(obj.store.release_sessions.remote([sid_oai])) == [sid_oai]
 
     # 2) Anthropic 2-turn multimodal TITO
     sid_anth = "mm-tito-anth"
-    areq = {**anthropic_request([red]), "session_id": sid_anth, "system": "sys", "output_config": {"effort": "high"}}
+    areq = {
+        **anthropic_request(initial_images),
+        "session_id": sid_anth,
+        "system": "sys",
+        "output_config": {"effort": "high"},
+    }
     aw1, a1 = run_turn(areq, FMT_ANTHROPIC, "anth-1", 1)
     areq["messages"].extend([
         {"role": "assistant", "content": a1["content"]},
@@ -1160,11 +1208,313 @@ def test_multimodal_tito_merges_turns_despite_chat_template_drift_openai_and_ant
     ])
     aw2, a2 = run_turn(areq, FMT_ANTHROPIC, "anth-2", 2)
 
-    assert "input_ids" not in aw1
-    assert aw2["messages"] == [] and aw2["image_data"] == [red, blue]
+    assert ("input_ids" in aw1) == text_first
+    assert aw2["messages"] == [] and aw2["image_data"] == [*initial_images, blue]
     assert "system" not in aw2 and "output_config" not in aw2
     abranches = ray.get(obj.store.export_session.remote(sid_anth, ["anth-1", "anth-2"]))
     assert len(abranches) == 1, f"Expected 1 merged Anthropic segment, got {len(abranches)}"
     assert abranches[0]["request_ids"] == ["anth-1", "anth-2"]
-    assert abranches[0]["image_data"] == [red, blue]
+    assert abranches[0]["image_data"] == [*initial_images, blue]
+    if text_first:
+        _check_text_to_image_export(abranches[0], [a1, a2])
     assert ray.get(obj.store.release_sessions.remote([sid_anth])) == [sid_anth]
+
+
+def _check_text_to_image_export(trace, responses):
+    ids, labels, logprobs, versions, routes = [], [], [], [], []
+    for step, response in enumerate(responses, start=1):
+        choice = response["choices"][0] if "choices" in response else response
+        prompt, output = response["prompt_token_ids"], choice["output_ids"]
+        # 后端实际返回的 prompt 必须保留上一轮采样 token，即使工具模板重新渲染会改变它们。
+        assert prompt[: len(ids)] == ids
+        added = len(prompt) - len(ids)
+        labels.extend([-100] * added + output)
+        logprobs.extend([0.0] * added + [-0.1] * len(output))
+        versions.extend([step] * (added + len(output)))
+        routes.extend(([0] + choice["routed_experts"].ravel().tolist())[len(ids) :])
+        ids = prompt + output
+
+    first = responses[0]["prompt_token_ids"]
+    assert trace["prompt_ids"] == first
+    assert trace["input_ids"] == ids
+    assert trace["response_ids"] == ids[len(first) :]
+    assert trace["response_model_steps"] == versions[len(first) :]
+    assert trace["labels"] == labels
+    assert trace["logprobs"] == pytest.approx(logprobs)
+    assert trace["routed_experts_shared"]
+    assert np.concatenate(ray.get(trace["routed_experts"])).ravel().tolist() == routes
+
+    processor = SimpleNamespace(
+        image_token_id=99,
+        image_processor=ImageProcessor(),
+        create_mm_token_type_ids=lambda inputs: [[int(token == 99) for token in inputs[0]]],
+    )
+    [part] = materialize_training_segments(
+        RolloutState(message=[]), [trace], score=1.0, terminal="Submitted", pack=512, processor=processor
+    )
+    assert part.train_meta.prompt_length == len(first)
+    assert part.train_meta.supervised_tokens == len(labels) - labels.count(-100)
+    assert part.extra_fields["request_ids"] == trace["request_ids"]
+    ctx = get_train_seq_ctx(torch.tensor([ids[:-1]]), part.position_ids, part.mm_info, prompt_length=len(first))
+    packed = SequenceContext.cat([ctx])
+    resolve_mm_inputs(packed)
+    assert packed.mm_token_type_ids.tolist() == [[int(t == 99) for t in ids[:-1]]]
+    assert packed.pixel_values.shape == (4 * len(trace["image_data"]), 3)
+
+
+@pytest.mark.parametrize("case", ["token_drift", "route_width", "route_dtype", "same_tokens"])
+def test_text_to_image_unsafe_prefix_starts_separate_trace(prefix_server, case):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    obj.enable_return_routed_experts = True
+    req = request([])
+    prompt = asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+    routes = np.ones((len(prompt), 1, 1), dtype=np.int32)
+    message = commit_turn(obj, "text", prompt, [20], req, step=1, routes=routes)
+    if case == "same_tokens":
+        # 两个不同的已提交回复可能对应同一串 token，不能猜测本次应继承哪一份路由。
+        commit_turn(obj, "retry", prompt, [20], req, step=2, routes=routes)
+
+    req["messages"].extend([message, request([image_uri()])["messages"][0]])
+    worker = asyncio.run(obj.on_request(req, FMT_OPENAI))
+    second = worker["input_ids"].copy()
+    assert second[: len(prompt) + 1] == [*prompt, 20]
+    if case == "token_drift":
+        second[len(prompt)] = 21
+    dtype = np.int64 if case == "route_dtype" else np.int32
+    width = 2 if case == "route_width" else 1
+    new_routes = np.full((len(second), 1, width), 3, dtype=dtype)
+    commit_turn(obj, "image", second, [30], req, step=3, routes=new_routes)
+    traces = ray.get(obj.store.export_session.remote("s", require_routed_experts=True))
+    [image_trace] = [trace for trace in traces if trace["request_ids"][-1] == "image"]
+    assert image_trace["request_ids"] == ["image"]
+    assert image_trace["prompt_ids"] == second
+    assert image_trace["labels"] == [-100] * len(second) + [30]
+    assert image_trace["response_model_steps"] == [3]
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "unleased",
+        "prompt_drift",
+        "forward_drift",
+        "conflicting_receipts",
+        "no_receipt",
+        "reserved_id_in_prompt",
+        "reserved_id_in_output",
+    ],
+)
+def test_text_to_image_does_not_forward_ineligible_history(prefix_server, case):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    req = request([])
+    if case == "reserved_id_in_prompt":
+        req["messages"][0]["content"] = "literal <|image|>"
+    prompt = asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+    output = 99 if case == "reserved_id_in_output" else 20
+    message = {"role": "assistant", "content": "tool"}
+    choice = {
+        "message": message,
+        "output_ids": [output],
+        "output_token_logprobs": [[-0.25, output]],
+        "finish_reason": "stop",
+    }
+    lease = None if case == "unleased" else SimpleNamespace(request_id="text", model_step=1)
+    response = {"choices": [choice]}
+    drifted = [*prompt[:-1], 1]
+    if case not in {"no_receipt", "forward_drift"}:
+        response["prompt_token_ids"] = drifted if case == "prompt_drift" else prompt
+    forwarded = drifted if case in {"forward_drift", "conflicting_receipts"} else None
+    asyncio.run(obj.on_response(response, FMT_OPENAI, req, lease=lease, forwarded_input_ids=forwarded))
+    req["messages"].extend([message, request([image_uri()])["messages"][0]])
+    worker = asyncio.run(obj.on_request(req, FMT_OPENAI))
+    assert "input_ids" not in worker
+    assert worker["messages"] == req["messages"]
+
+    # 无租约的文本回复在 token 上可能完全吻合，仍不能成为后续训练轨迹的父节点。
+    second = [10, 99, 11] if case.startswith("reserved_id") else [*prompt, output, 99, 11]
+    commit_turn(obj, "image", second, [30], req, step=2)
+    [trace] = ray.get(obj.store.export_session.remote("s", ["image"]))
+    assert trace["prompt_ids"] == second
+    assert trace["request_ids"] == ["image"]
+
+
+def test_text_to_image_sibling_and_text_continuation_train_shared_parent_once(prefix_server):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    first = request([])
+    prompt = asyncio.run(obj.on_request(first, FMT_OPENAI))["input_ids"]
+    # 文本后端未回显 prompt_token_ids 时，实际转发的 input_ids 也能验证首轮。
+    msg = {"role": "assistant", "content": "read"}
+    choice = {"message": msg, "output_ids": [20], "output_token_logprobs": [[-0.25, 20]], "finish_reason": "stop"}
+    asyncio.run(
+        obj.on_response(
+            {"choices": [choice]},
+            FMT_OPENAI,
+            first,
+            lease=SimpleNamespace(request_id="read", model_step=1),
+            forwarded_input_ids=prompt,
+        )
+    )
+
+    def branch(images):
+        messages = [*first["messages"], msg, request(images)["messages"][0]]
+        req = {**first, "messages": messages}
+        return req, asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+
+    image_req, image_ids = branch([image_uri()])
+    assert image_ids[: len(prompt) + 1] == [*prompt, 20]
+    with pytest.raises(ValueError, match="Conflicting trace write"):
+        commit_turn(obj, "read", image_ids, [21], image_req, step=2)
+    commit_turn(obj, "view", image_ids, [21], image_req, step=2)
+    text_req, text_ids = branch([])
+    assert text_ids[: len(prompt) + 1] == [*prompt, 20]
+    commit_turn(obj, "text", text_ids, [22], text_req, step=3)
+
+    image, text = ray.get(obj.store.export_session.remote("s", ["read", "view", "text"]))
+    assert image["request_ids"] == ["read", "view"]
+    assert text["request_ids"] == ["read", "text"]
+    assert image["image_data"] == [image_uri()]
+    assert "image_data" not in text
+    assert [x for x in image["labels"] if x != -100] == [20, 21]
+    assert [x for x in text["labels"] if x != -100] == [22]
+
+
+@pytest.mark.parametrize("backend_drift", [False, True])
+def test_text_to_image_uses_selected_sibling_not_longest_matching_tokens(prefix_server, backend_drift):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    req = request([])
+    prompt = asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+    selected = commit_turn(obj, "a", prompt, [20], req, step=1)
+    followup = {**req, "messages": [*req["messages"], selected, request([image_uri()])["messages"][0]]}
+    expected = asyncio.run(obj.on_request(followup, FMT_OPENAI))["input_ids"]
+    start = len(prompt)
+    delta_first = expected[start + 1]
+
+    # B 的末 token 恰好与 A 后续输入的首 token 相同。不能把这段输入当成 B 的监督标签。
+    output = 22 if backend_drift else 20
+    commit_turn(obj, "b", prompt, [output, delta_first], req, step=2)
+    forwarded = asyncio.run(obj.on_request(followup, FMT_OPENAI))["input_ids"]
+    assert forwarded == expected
+    assert forwarded[start : start + 2] == [20, delta_first]
+    returned = forwarded.copy()
+    returned[start] = output
+    commit_turn(obj, "image", returned, [30], followup, step=3)
+    traces = ray.get(obj.store.export_session.remote("s", ["a", "b", "image"]))
+    [image] = [trace for trace in traces if trace["request_ids"][-1] == "image"]
+    assert image["input_ids"] == [*returned, 30]
+    assert image["labels"][start + 1] == -100
+    if backend_drift:
+        assert image["request_ids"] == ["image"]
+        assert image["prompt_ids"] == returned
+        assert image["response_model_steps"] == [3]
+    else:
+        assert image["request_ids"] == ["a", "image"]
+        assert image["labels"][start] == 20
+        assert image["response_model_steps"] == [1] + [3] * (len(returned) - start)
+
+
+def test_text_to_image_does_not_reuse_edited_assistant_without_eos(prefix_server):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    req = request([])
+    prompt = asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+    message = commit_turn(obj, "read", prompt, [20, 77], req, step=1)
+    # GLM 渲染后没有末尾 EOS，"reply reader" 的字符串前缀并不能证明上一条消息未被编辑。
+    edited = {**message, "content": message["content"] + "er"}
+    req["messages"].extend([edited, request([image_uri()])["messages"][0]])
+    worker = asyncio.run(obj.on_request(req, FMT_OPENAI))
+    assert "input_ids" not in worker
+    assert worker["messages"] == req["messages"]
+    returned = [*prompt, 20, 77, 12, 99, 13]
+    commit_turn(obj, "image", returned, [30], req, step=2)
+    [trace] = ray.get(obj.store.export_session.remote("s", ["image"]))
+    assert trace["request_ids"] == ["image"]
+    assert trace["prompt_ids"] == returned
+    assert trace["labels"] == [-100] * len(returned) + [30]
+
+
+def test_get_turn_tokens_uses_exact_terminal_and_prompt_tail_across_nodes(prefix_server):
+    obj = prefix_server
+    obj.tokenizer = drift_tokenizer()
+    obj.supports_routed_experts_start_len = False
+    req = request([])
+    prompt = asyncio.run(obj.on_request(req, FMT_OPENAI))["input_ids"]
+    msg = commit_turn(obj, "text", prompt, [20, 77], req, step=1)
+    req["messages"].extend([msg, request([image_uri()])["messages"][0]])
+    first_image = [*prompt, 20, 77, 99]
+    msg2 = commit_turn(obj, "image", first_image, [21], req, step=2)
+    req["messages"].extend([msg2, {"role": "user", "content": "continue"}])
+    commit_turn(obj, "empty", [*first_image, 21, 12], [], req, step=3)
+    before = ray.get(obj.store.keys.remote("s"))
+    assert ray.get(obj.store.get_turn_tokens.remote("s", "text")) == {
+        "prompt_tail": prompt[-3:],
+        "output_ids": [20, 77],
+        "finish_reason": "stop",
+    }
+    assert ray.get(obj.store.get_turn_tokens.remote("s", "image")) == {
+        "prompt_tail": [20, 77, 99],
+        "output_ids": [21],
+        "finish_reason": "stop",
+    }
+    # 生成为空时，末三个输入分别来自首图、上一次回复和本轮输入。
+    assert ray.get(obj.store.get_turn_tokens.remote("s", "empty")) == {
+        "prompt_tail": [99, 21, 12],
+        "output_ids": [],
+        "finish_reason": "stop",
+    }
+    assert ray.get(obj.store.keys.remote("s")) == before
+    [trace] = ray.get(obj.store.export_session.remote("s", ["text", "image", "empty"]))
+    assert trace["request_ids"] == ["text", "image", "empty"]
+
+
+def test_get_turn_tokens_empty_text_generation_at_prompt_boundary(prefix_server):
+    obj = prefix_server
+    obj.tokenizer.apply_chat_template.return_value = "Q"
+    obj.tokenizer.encode.return_value = [10, 11]
+    choice = {"message": {"role": "assistant", "content": ""}, "finish_reason": "length", "output_ids": []}
+    asyncio.run(
+        obj.on_response(
+            {"choices": [choice]},
+            FMT_OPENAI,
+            request([]),
+            lease=SimpleNamespace(request_id="empty", model_step=0),
+            forwarded_input_ids=[10, 11],
+        )
+    )
+    assert ray.get(obj.store.get_turn_tokens.remote("s", "empty")) == {
+        "prompt_tail": [10, 11],
+        "output_ids": [],
+        "finish_reason": "length",
+    }
+
+
+def test_get_turn_tokens_rejects_missing_unleased_or_ambiguous_terminal(prefix_server):
+    store = prefix_server.store
+    with pytest.raises(ValueError, match="Expected one committed"):
+        ray.get(store.get_turn_tokens.remote("missing", "req"))
+    assert "missing" not in ray.get(store.list_sessions.remote())
+
+    # 模拟已有两个相同 request_id 的终端记录，不能按写入顺序任选一条。
+    for key, rid, step in (("a", "dup", 1), ("b", "dup", 2), ("c", "unleased", None)):
+        terminal = TokenizedSegment(
+            text=key,
+            token_ids=[20],
+            labels=[20],
+            messages=[{"role": "assistant", "content": key}],
+            request_id=rid,
+            model_step=step,
+            routed_experts_shared=step is not None,
+            finish_reason="stop",
+        )
+        ray.get(store.insert.remote("s", key, terminal))
+    for rid in ("missing", "dup", "unleased"):
+        with pytest.raises(ValueError, match="Expected one committed"):
+            ray.get(store.get_turn_tokens.remote("s", rid))

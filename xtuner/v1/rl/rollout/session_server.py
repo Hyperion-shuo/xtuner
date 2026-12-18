@@ -5,6 +5,7 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass
 from functools import cached_property, partial, reduce
 from http import HTTPStatus
 from operator import add
@@ -47,6 +48,7 @@ from .session_routing import (
     split_session_path,
     validate_client_max_size,
 )
+from .trace_selection import _trace_message_key
 from .trace_store import TokenizedSegment, get_store
 from .utils import routed_expert_row_count
 
@@ -56,6 +58,28 @@ FMT_ANTHROPIC = "anthropic"
 
 # Fields the SessionServer consumes locally and never forwards upstream.
 _SESSION_SERVER_ONLY_KEYS = {"session_id", "_xt_request_id", "_xt_model_step"}
+
+
+@dataclass
+class _MultimodalSelection:
+    """Request-local receipt. Never sent to the inference backend."""
+
+    text_history_key: str | None = None
+
+
+def _text_history_key(messages: list[dict], tools: Any) -> str | None:
+    """Identify the last complete assistant turn before the first image, including its tool contract."""
+    end = 0
+    for index, message in enumerate(messages):
+        if collect_image_data([message]):
+            break
+        if message.get("role") == "assistant":
+            end = index + 1
+    if not end:
+        return None
+    # GLM 的回复末尾未必有 EOS。仅凭模板字符串前缀无法区分 read 和 reader。
+    history = [_trace_message_key(message) for message in messages[:end]]
+    return hashlib.sha256(json.dumps([tools, history], sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
 
 def _normalize_path(req_path: str) -> str:
@@ -456,7 +480,9 @@ class SessionServer:
         return not detect_inline_system_support(template)
 
     @observe_phase("model/prepare")
-    async def on_request(self, req_body: dict, fmt: str, *, trace_enabled: bool = True) -> dict:
+    async def on_request(
+        self, req_body: dict, fmt: str, *, trace_enabled: bool = True, selection: _MultimodalSelection | None = None
+    ) -> dict:
         """Normalize the request to drive the prefix cache + inject extension
         fields. Trace requests derive routing offsets from complete retained
         nodes; evaluation requests strip caller-provided routing offsets.
@@ -473,6 +499,7 @@ class SessionServer:
             trace_enabled (bool): Whether the request should populate the
                 trace_store. Disabled when the caller sets
                 ``return_token_ids=False`` (evaluate path).
+            selection: Request-local receipt for the text parent selected before forwarding.
 
         Returns:
             dict: The forward-ready request body. The wire shape still
@@ -543,8 +570,13 @@ class SessionServer:
                     transcript, openai_tools, req_body, fmt, add_generation_prompt=True
                 )
                 if prompt_text:
-                    matched_text, expanded_prefix_ids, matched_images = (
-                        await self.store.find_multimodal_text_prefix.remote(session_id, prompt_text, image_keys)
+                    text_history_key = _text_history_key(openai_messages, openai_tools)
+                    (
+                        matched_text,
+                        expanded_prefix_ids,
+                        matched_images,
+                    ) = await self.store.find_multimodal_text_prefix.remote(
+                        session_id, prompt_text, image_keys, text_history_key
                     )
                     if matched_text and expanded_prefix_ids:
                         delta_text = prompt_text[len(matched_text) :]
@@ -562,6 +594,8 @@ class SessionServer:
                             worker_req["input_ids"] = collapsed_prefix_ids + delta_ids
                             worker_req["image_data"] = images
                             worker_req["messages"] = []
+                            if selection is not None:
+                                selection.text_history_key = text_history_key
                             if fmt == FMT_ANTHROPIC:
                                 worker_req.pop("system", None)
                                 worker_req.pop("output_config", None)
@@ -646,6 +680,8 @@ class SessionServer:
         orig_req_body: dict,
         *,
         routed_experts_start_len: int = 0,
+        forwarded_input_ids: list[int] | None = None,
+        selection: _MultimodalSelection | None = None,
         lease: RequestLease | None = None,
     ) -> dict:
         """Trace the assistant turn into ``trace_store`` (always in OpenAI
@@ -661,6 +697,8 @@ class SessionServer:
                 forwarded to the worker no longer carries ``messages`` /
                 ``system`` / ``tools``.
             routed_experts_start_len (int): Expanded routing rows skipped by the worker.
+            forwarded_input_ids: Actual text IDs sent to the worker, before any later changes to the prefix cache.
+            selection: The local receipt from ``on_request`` when called via the HTTP proxy.
             lease (RequestLease | None): Admission lease of this request. Its identity is written to every
                 trace node; a non-``None`` lease makes routed-expert refs shared with sibling segments.
 
@@ -749,7 +787,16 @@ class SessionServer:
             )
             if reuse_prefix:
                 await self._commit_multimodal_prefix(
-                    session_id, prompt_ids, images, routes, response, orig_req_body=orig_req_body, fmt=fmt
+                    session_id,
+                    prompt_ids,
+                    images,
+                    routes,
+                    response,
+                    orig_req_body=orig_req_body,
+                    fmt=fmt,
+                    text_history_key=(
+                        selection.text_history_key if selection is not None else _text_history_key(messages, tools)
+                    ),
                 )
                 return worker_resp
 
@@ -862,6 +909,29 @@ class SessionServer:
                 " The upstream worker may encounter an LLM call error."
             )
 
+        # 工具首次返回图片前，纯文本轮次也能成为多模态父链。只有带租约、无图片占位且
+        # 与后端回执一致的文本 token 可以参与匹配，旧文本缓存继续使用原来的模板键。
+        image_token_id = getattr(self, "multimodal_trace_image_token_id", None)
+        image_keys: list[str] | None = None
+        expert_layout = None
+        if lease is not None and image_token_id is not None:
+            prompt_ids = worker_resp.get("prompt_token_ids")
+            if prompt_ids is None:
+                prompt_ids = forwarded_input_ids
+            expected_ids = [token for node in prefix_nodes for token in node.value.token_ids]
+            expected_ids.extend(delta_ids)
+            if raw_routed_expert is not None and raw_routed_expert.ndim == 3 and all(raw_routed_expert.shape[1:]):
+                expert_layout = (raw_routed_expert.shape[1], raw_routed_expert.shape[2], raw_routed_expert.dtype.str)
+            if (
+                prompt_ids == expected_ids
+                and (forwarded_input_ids is None or forwarded_input_ids == prompt_ids)
+                and image_token_id not in expected_ids
+                and all(type(t) is int and t >= 0 and t != image_token_id for t in output_token_ids)
+                and (raw_routed_expert is None or expert_layout is not None)
+                and all(n.value.image_keys == [] and n.value.expert_layout == expert_layout for n in prefix_nodes)
+            ):
+                image_keys = []
+
         # Single-phase write: nodes are persisted only now, already carrying their
         # final ``expert_key`` (a valid ref for MoE, None for dense). Every assert /
         # raise above runs before any write, so a dropped turn leaves nothing
@@ -873,6 +943,8 @@ class SessionServer:
                 text=delta_text,
                 token_ids=delta_ids,
                 expert_key=delta_expert,
+                expert_layout=expert_layout,
+                image_keys=image_keys,
                 request_id=request_id,
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
@@ -886,6 +958,10 @@ class SessionServer:
                 delta_segment.messages = full_messages if lease is not None else None
                 delta_segment.tools = tools if lease is not None else None
                 delta_segment.finish_reason = turn_finish if lease is not None else None
+                delta_segment.rendered_prefix_text = new_prompt if image_keys is not None else None
+                delta_segment.text_history_key = (
+                    _text_history_key(full_messages, tools) if image_keys is not None else None
+                )
             await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
             if empty_turn:
                 return worker_resp
@@ -898,6 +974,10 @@ class SessionServer:
                 logprobs=output_logprobs,
                 labels=output_token_ids,
                 expert_key=response_expert,
+                expert_layout=expert_layout,
+                image_keys=image_keys,
+                rendered_prefix_text=new_prompt if image_keys is not None else None,
+                text_history_key=_text_history_key(full_messages, tools) if image_keys is not None else None,
                 tool_call_count=len(assistant_msg.get("tool_calls") or []),
                 request_id=request_id,
                 model_step=model_step,
@@ -967,6 +1047,7 @@ class SessionServer:
         *,
         orig_req_body: dict | None = None,
         fmt: str = FMT_OPENAI,
+        text_history_key: str | None = None,
     ) -> None:
         image_token_id = self.multimodal_trace_image_token_id
         assert image_token_id is not None and response.messages is not None
@@ -988,7 +1069,7 @@ class SessionServer:
         if routes is not None:
             response.expert_layout = (routes.shape[1], routes.shape[2], routes.dtype.str)
         prefix, matched_len, matched_images = await self.store.find_multimodal_prefix.remote(
-            session_id, prompt_ids, spans, image_keys, response.expert_layout
+            session_id, prompt_ids, spans, image_keys, response.expert_layout, text_history_key
         )
 
         prompt = None
@@ -1179,6 +1260,7 @@ class SessionServer:
         request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
         request_data = None
         orig_req_body: Optional[dict] = None
+        selection = _MultimodalSelection()
         trace_enabled = False
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
@@ -1228,7 +1310,9 @@ class SessionServer:
                     orig_return_routed_experts = _bool_request_value(request_data.get("return_routed_experts"), True)
 
                     prepare_start = time.perf_counter()
-                    request_data = await self.on_request(request_data, fmt, trace_enabled=trace_enabled)
+                    request_data = await self.on_request(
+                        request_data, fmt, trace_enabled=trace_enabled, selection=selection
+                    )
                     prepare_s = time.perf_counter() - prepare_start
                     request_body = json.dumps(request_data).encode("utf-8")
             except (json.JSONDecodeError, UnicodeDecodeError):
@@ -1408,6 +1492,8 @@ class SessionServer:
                         fmt,
                         orig_req_body,
                         lease=lease,
+                        forwarded_input_ids=request_data.get("input_ids"),
+                        selection=selection,
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
                     )
                     trace_s = time.perf_counter() - trace_start

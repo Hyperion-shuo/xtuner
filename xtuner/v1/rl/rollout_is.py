@@ -36,6 +36,7 @@ References:
 - Off-policy RL: https://fengyao.notion.site/off-policy-rl
 """
 
+import math
 from typing import Any, Optional, Tuple
 
 import torch
@@ -570,42 +571,59 @@ def compute_mismatch_metrics(
 
 
 def merge_rollout_is_metrics(rollout_is_metrics: list[dict[str, float]], device="cuda") -> dict[str, float]:
-    metrics = {}
-    keys = [k for k in rollout_is_metrics[0].keys() if k != "mismatch/valid"]
+    metrics: dict[str, float] = {}
+    local_keys = sorted({k for m in rollout_is_metrics for k in m.keys() if k != "mismatch/valid"})
+    is_dist = dist.is_available() and dist.is_initialized()
+    if is_dist:
+        gathered_keys: list[list[str]] = [[] for _ in range(dist.get_world_size())]
+        dist.all_gather_object(gathered_keys, local_keys)
+        keys = sorted({k for rank_keys in gathered_keys for k in rank_keys})
+    else:
+        keys = local_keys
 
-    is_valids = [m.get("mismatch/valid", True) for m in rollout_is_metrics]
+    is_valids = [bool(m.get("mismatch/valid", True)) for m in rollout_is_metrics]
     valid_tensor = torch.tensor(is_valids, dtype=torch.float32, device=device)
     count_value = valid_tensor.sum()
-    dist.all_reduce(count_value, op=dist.ReduceOp.SUM)
+    if is_dist:
+        dist.all_reduce(count_value, op=dist.ReduceOp.SUM)
     count = count_value.item()
 
     for key in keys:
-        values = []
+        is_max = "max" in key
+        is_min = (not is_max) and ("min" in key)
+        values: list[float] = []
         for m, is_valid in zip(rollout_is_metrics, is_valids):
-            if is_valid:
-                values.append(m[key])
-            elif "max" in key:
+            if is_valid and key in m:
+                values.append(float(m[key]))
+            elif is_max:
                 values.append(float("-inf"))
-            elif "min" in key:
+            elif is_min:
                 values.append(float("inf"))
             else:
                 values.append(0.0)
+        if not values:
+            values = [float("-inf") if is_max else (float("inf") if is_min else 0.0)]
         value_tensor = torch.tensor(values, dtype=torch.float32, device=device)
 
         # Aggregate across all processes
         if count == 0:
             metrics[key] = 0.0
-        elif "max" in key:
+        elif is_max:
             max_value = value_tensor.max()
-            dist.all_reduce(max_value, op=dist.ReduceOp.MAX)
-            metrics[key] = max_value.item()
-        elif "min" in key:
+            if is_dist:
+                dist.all_reduce(max_value, op=dist.ReduceOp.MAX)
+            v = max_value.item()
+            metrics[key] = v if math.isfinite(v) else 0.0
+        elif is_min:
             min_value = value_tensor.min()
-            dist.all_reduce(min_value, op=dist.ReduceOp.MIN)
-            metrics[key] = min_value.item()
+            if is_dist:
+                dist.all_reduce(min_value, op=dist.ReduceOp.MIN)
+            v = min_value.item()
+            metrics[key] = v if math.isfinite(v) else 0.0
         else:
             sum_value = value_tensor.sum()
-            dist.all_reduce(sum_value, op=dist.ReduceOp.SUM)
+            if is_dist:
+                dist.all_reduce(sum_value, op=dist.ReduceOp.SUM)
             metrics[key] = sum_value.item() / count
 
     return metrics

@@ -230,6 +230,18 @@ class TokenizedSegment(BaseModel):
     tools: Any = Field(default=None, repr=False)
     finish_reason: Literal["stop", "length"] | None = None
     rendered_prefix_text: str | None = Field(default=None, repr=False)
+    text_history_key: str | None = Field(default=None, repr=False)
+
+    @property
+    def multimodal_prefix_eligible(self) -> bool:
+        """An empty key list denotes verified text, None denotes an unverified or legacy segment."""
+        return (
+            self.image_keys is not None
+            and bool(self.request_id)
+            and self.model_step is not None
+            and self.routed_experts_shared
+            and (self.expert_key is None) == (self.expert_layout is None)
+        )
 
     def model_post_init(self, _):
         if self.labels is None:
@@ -256,6 +268,13 @@ class TreeNode:
     parent: Optional["TreeNode"]
     children: dict[str, "TreeNode"] = field(default_factory=dict)
     written_at: float = field(default_factory=time.time)
+
+
+def _matches_text_parent(node: TreeNode, image_offset: int, text_history_key: str | None) -> bool:
+    # 再次看图时也要核验首图边界，不能绕过被编辑的纯文本父链。原生图片根不需要文本父节点。
+    if image_offset or not node.value.image_keys or node.parent is None or node.parent.parent is None:
+        return True
+    return text_history_key is not None and node.parent.value.text_history_key == text_history_key
 
 
 class Trie:
@@ -599,6 +618,46 @@ class RolloutTraceStore:
         trie = self.get_or_create(session_id)
         return trie.insert(key, value)
 
+    def get_turn_tokens(self, session_id: str, request_id: str) -> dict[str, Any]:
+        """Return one leased turn's sampled IDs and at most three preceding context IDs."""
+        trie = self.sessions.get(session_id)
+        terminal = None
+        stack = [trie.root] if trie is not None and request_id else []
+        while stack:
+            node = stack.pop()
+            stack.extend(node.children.values())
+            segment = node.value
+            if (
+                not isinstance(segment, TokenizedSegment)
+                or segment.request_id != request_id
+                or not segment.finish_reason
+            ):
+                continue
+            if (
+                terminal is not None
+                or segment.model_step is None
+                or segment.messages is None
+                or not segment.routed_experts_shared
+            ):
+                raise ValueError("Expected one committed leased turn")
+            terminal = node
+        if terminal is None:
+            raise ValueError("Expected one committed leased turn")
+
+        # 仅按已提交标签取真实输出。空回复的终点可能就是全掩码的 prompt 增量。
+        turn = terminal.value
+        labels = turn.labels
+        if labels is None or len(labels) != len(turn.token_ids):
+            raise ValueError("Invalid committed turn labels")
+        start = next((i for i, label in enumerate(labels) if label != -100), len(labels))
+        output_ids = [token for token, label in zip(turn.token_ids, labels) if label != -100]
+        tail = turn.token_ids[max(0, start - 3) : start]
+        parent = terminal.parent
+        while len(tail) < 3 and parent is not None and parent.parent is not None:
+            tail = parent.value.token_ids[len(tail) - 3 :] + tail
+            parent = parent.parent
+        return {"prompt_tail": tail, "output_ids": output_ids, "finish_reason": turn.finish_reason}
+
     def find_multimodal_prefix(
         self,
         session_id: str,
@@ -606,6 +665,7 @@ class RolloutTraceStore:
         image_spans: list[tuple[int, int]],
         image_keys: list[str],
         expert_layout: tuple[int, int, str] | None,
+        text_history_key: str | None = None,
     ) -> tuple[str, int, int]:
         """Find the longest reusable prefix ending at an unambiguous committed response."""
         trie = self.sessions.get(session_id)
@@ -613,14 +673,16 @@ class RolloutTraceStore:
             return "", 0, 0
         image_ends = [end for _, end in image_spans]
         matches: dict[int, tuple[str, int] | None] = {}
-        stack = [(key, node, 0, 0) for key, node in trie.root.children.items() if key.startswith(_MULTIMODAL_PREFIX)]
+        # 首张工具图可以出现在纯文本回复之后。逐段核对租约、路由与实际 token，不能只查多模态根键。
+        stack = [(key, node, 0, 0) for key, node in trie.root.children.items()]
         while stack:
             key, node, offset, image_offset = stack.pop()
             segment = node.value
             if (
                 not isinstance(segment, TokenizedSegment)
-                or segment.image_keys is None
+                or not segment.multimodal_prefix_eligible
                 or segment.expert_layout != expert_layout
+                or not _matches_text_parent(node, image_offset, text_history_key)
             ):
                 continue
             end = offset + len(segment.token_ids)
@@ -632,8 +694,9 @@ class RolloutTraceStore:
             if image_keys[image_offset:image_end] != segment.image_keys:
                 continue
             if segment.finish_reason is not None and (segment.token_ids or end < len(prompt_ids)):
-                # 同长度有多个已提交回复时，不能猜测该前缀来自哪次采样。
-                matches[end] = (key, image_end) if end not in matches else None
+                # 首图只接到本次选择的完整文本轮。兄弟也须计入同长度冲突，避免误认同 token 的重试。
+                selected = image_end > 0 or (text_history_key and segment.text_history_key == text_history_key)
+                matches[end] = (key, image_end) if selected and end not in matches else None
             stack.extend((key + edge, child, end, image_end) for edge, child in node.children.items())
         for end in sorted(matches, reverse=True):
             if matches[end] is not None:
@@ -646,22 +709,26 @@ class RolloutTraceStore:
         session_id: str,
         prompt_text: str,
         image_keys: list[str],
+        text_history_key: str | None = None,
     ) -> tuple[str, list[int], int]:
         """Find the longest committed multimodal turn whose rendered chat-template text prefixes ``prompt_text``."""
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
             return "", [], 0
-        matches: dict[int, tuple[str, list[int], int] | None] = {}
+        matches: dict[int, tuple[str, list[TokenizedSegment], int] | None] = {}
         stack: list[tuple[TreeNode, list[TokenizedSegment], int]] = [
-            (node, [], 0)
-            for key, node in trie.root.children.items()
-            if key.startswith(_MULTIMODAL_PREFIX)
+            (node, [], 0) for node in trie.root.children.values()
         ]
         while stack:
             node, path, image_offset = stack.pop()
             segment = node.value
-            if not isinstance(segment, TokenizedSegment) or segment.image_keys is None:
+            if (
+                not isinstance(segment, TokenizedSegment)
+                or not segment.multimodal_prefix_eligible
+                or not _matches_text_parent(node, image_offset, text_history_key)
+            ):
                 continue
+            assert segment.image_keys is not None
             next_image_offset = image_offset + len(segment.image_keys)
             if next_image_offset > len(image_keys) or image_keys[image_offset:next_image_offset] != segment.image_keys:
                 continue
@@ -671,22 +738,25 @@ class RolloutTraceStore:
                 segment.finish_reason is not None
                 and rendered
                 and prompt_text.startswith(rendered)
+                and (next_image_offset > 0 or (text_history_key and segment.text_history_key == text_history_key))
                 and (segment.token_ids or len(rendered) < len(prompt_text))
             ):
                 length = len(rendered)
                 if length in matches:
                     matches[length] = None
                 else:
-                    expanded_ids: list[int] = []
-                    for seg in next_path:
-                        expanded_ids.extend(seg.token_ids)
-                    matches[length] = (rendered, expanded_ids, next_image_offset)
+                    matches[length] = (rendered, next_path, next_image_offset)
             for child in node.children.values():
                 stack.append((child, next_path, next_image_offset))
         for length in sorted(matches, reverse=True):
             hit = matches[length]
             if hit is not None:
-                return hit
+                # 只展开最终命中的链，避免为每个纯文本历史轮次复制整段上下文。
+                rendered, path, image_count = hit
+                expanded_ids = []
+                for seg in path:
+                    expanded_ids.extend(seg.token_ids)
+                return rendered, expanded_ids, image_count
         return "", [], 0
 
     def commit_multimodal_turn(
@@ -701,13 +771,26 @@ class RolloutTraceStore:
             or response.messages is None
         ):
             raise ValueError("Multimodal trace turn is missing sampling provenance")
+        key = prefix or _MULTIMODAL_PREFIX
         if prefix:
             trie = self.sessions.get(session_id)
-            if trie is None or not prefix.startswith(_MULTIMODAL_PREFIX):
+            if trie is None:
                 raise ValueError("Multimodal trace prefix is missing its committed response")
-            key, parents = trie.search(prefix)
-            if key != prefix or not getattr(parents[-1].value, "finish_reason", None):
+            matched_key, parents = trie.search(prefix)
+            if (
+                matched_key != prefix
+                or not all(
+                    isinstance(node.value, TokenizedSegment)
+                    and node.value.multimodal_prefix_eligible
+                    and node.value.expert_layout == response.expert_layout
+                    for node in parents
+                )
+                or not parents[-1].value.finish_reason
+            ):
                 raise ValueError("Multimodal trace prefix is missing its committed response")
+            if not any(node.value.image_keys for node in parents):
+                # 首图下接到原文本节点，以独立边区分后续文本分支，不复制父节点及其训练标签。
+                key += "\x00" + _MULTIMODAL_PREFIX
         elif prompt is None:
             raise ValueError("Multimodal trace root requires a prompt")
         trie = self.get_or_create(session_id)
@@ -719,7 +802,6 @@ class RolloutTraceStore:
             stack.extend(node.children.values())
         # 父回复与请求 ID 校验通过后，用寻址边原子提交本轮的 prompt 增量和回复。
         edge = request_id.encode().hex() + ":"
-        key = prefix or _MULTIMODAL_PREFIX
         prompt_edge = edge + "p/" if prompt is not None else ""
         response_edge = edge + "r/"
         full_key = key + prompt_edge + response_edge
