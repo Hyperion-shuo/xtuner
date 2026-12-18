@@ -76,11 +76,7 @@ def test_training_worker_keeps_ray_routes_and_padding_in_uint16(sp_mesh: _FakeSP
     route_ref = ray.ObjectRef(bytes(28))
     routed_experts = np.array([[[0, 255], [256, 65535]]], dtype=np.uint16)
     padding_marker = torch.empty(1)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 2), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref, padding_marker],
-    )
+    seq_ctx = _make_seq_ctx(2, rollout_routed_experts=[route_ref, padding_marker])
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routed_experts]):
         resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65536), pack_max_length=2, sp_mesh=sp_mesh)
@@ -118,11 +114,7 @@ def test_training_worker_uses_uint16_for_full_padding_batch(sp_size: int):
 def test_training_worker_preserves_long_fallback():
     route_ref = ray.ObjectRef(bytes(28))
     routed_experts = np.array([[[65536, 0], [1, 2]]], dtype=np.int64)
-    seq_ctx = SimpleNamespace(
-        input_ids=torch.zeros((1, 1), dtype=torch.long),
-        pixel_values=None,
-        rollout_routed_experts=[route_ref],
-    )
+    seq_ctx = _make_seq_ctx(1, rollout_routed_experts=[route_ref])
 
     with patch("xtuner.v1.rl.trainer.train_batch.ray.get", return_value=[routed_experts]):
         resolve_pack_refs(seq_ctx, model_cfg=_language_cfg(n_routed_experts=65537), pack_max_length=1)
@@ -236,3 +228,22 @@ def test_sequence_context_pre_sharded_routed_experts_lifecycle():
         bad_ctx = _make_seq_ctx(4, rollout_routed_experts=full_experts[:3], sharded=True)
         with pytest.raises(AssertionError, match="Pre-sharded rollout_routed_experts"):
             bad_ctx.split(sp_mesh)
+
+
+def test_multimodal_sp_keeps_full_pixel_tensors_and_local_routes():
+    refs = [_fake_ref(i) for i in (1, 2, 3)]
+    payloads = {
+        refs[0]: torch.ones(2, 4),
+        refs[1]: torch.zeros(3, 4),
+        refs[2]: np.arange(32, dtype=np.uint16).reshape(8, 2, 2),
+    }
+    ctx = _make_seq_ctx(8, rollout_routed_experts=[refs[2]])
+    ctx.pixel_values = [refs[0]]
+    ctx.pixel_values_videos = [refs[1]]
+    with patch("xtuner.v1.rl.trainer.train_batch.ray.get", side_effect=lambda rs: [payloads[r] for r in rs]):
+        resolve_pack_refs(
+            ctx, model_cfg=_language_cfg(n_routed_experts=64), pack_max_length=8, sp_mesh=_FakeSPMesh(8, 3)
+        )
+    torch.testing.assert_close(ctx.pixel_values, payloads[refs[0]])
+    torch.testing.assert_close(ctx.pixel_values_videos, payloads[refs[1]])
+    torch.testing.assert_close(ctx.rollout_routed_experts.long(), torch.arange(12, 16).reshape(1, 2, 2))
