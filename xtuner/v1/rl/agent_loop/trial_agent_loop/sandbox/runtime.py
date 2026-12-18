@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import asyncio
-import os
 import hashlib
 import json
 import logging
+import os
 import secrets
 import shlex
 import tarfile
@@ -121,7 +121,6 @@ def sandbox_release_status(entry: _CreateEntry, delete_outcomes_by_id: dict[str,
     if delete_outcomes_by_id.get(entry.receipt.id, "NO_ACK") is None:
         return "DELETED"
     return "TTL" if entry.receipt.effective_expiry else "UNCONTAINED"
-
 
 
 _NODE_CACHE_MIN_BYTES = 10 * 1024 * 1024
@@ -1093,11 +1092,7 @@ class SandboxRuntime:
             )
         else:
             tar_extract = f"tar -xf {shlex.quote(remote_tar)} -C {shlex.quote(dest_dir)}"
-        unpack_cmd: str = (
-            f"mkdir -p {shlex.quote(dest_dir)} && "
-            f"{tar_extract} && "
-            f"rm -f {shlex.quote(remote_tar)}"
-        )
+        unpack_cmd: str = f"mkdir -p {shlex.quote(dest_dir)} && {tar_extract} && rm -f {shlex.quote(remote_tar)}"
         out = await self.client.exec(
             resource,
             unpack_cmd,

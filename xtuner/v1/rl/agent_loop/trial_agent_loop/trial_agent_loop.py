@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from builtins import BaseExceptionGroup, ExceptionGroup
 from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
-import time
 from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
@@ -300,7 +300,9 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
             if self.shared_concurrency_limit is None:
                 raise ValueError("shared_concurrency_pool requires shared_concurrency_limit")
             if self.cpu_resources is not None:
-                raise ValueError("shared_concurrency_pool requires local TrialAgentLoop instances (cpu_resources=None)")
+                raise ValueError(
+                    "shared_concurrency_pool requires local TrialAgentLoop instances (cpu_resources=None)"
+                )
         return self
 
     def build_local(
