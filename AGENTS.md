@@ -43,6 +43,10 @@
 
 SessionServer 的普通文本轮使用 [search_text 与 commit_turn](xtuner/v1/rl/rollout/README.md)。同一请求持有租约时复用准备阶段的前缀，写入前校验字符数、token 数和增量专家路由。保持原始 token 和图文兼容性，模板规范化只用于渲染，保留续写需要的原始工具参数。回归见 tests/rl/test_trace_store.py 和 tests/rl/test_session_server_trace.py。
 
+### TraceStore 会话分片
+
+新增按会话访问的 Store RPC 时，同步检查 [分片路由](xtuner/v1/rl/rollout/README.md#按会话分片) 和 `_SESSION_SHARD_METHODS`。普通请求、显式续写、训练导出与释放须定位到同一分片。默认单 Actor。回归见 `tests/rl/test_trace_store.py::TestShardedTraceStore` 和 `tests/rl/test_trace_sessions_v3.py::TestAssistantContinuation`。
+
 ### 文本续写
 
 修改 mini_agent 的逐请求上限或 assistant 续写时，同步检查 [Bridge 协议](plugins/mini_agent/README.md)、TrialAgentLoop、RolloutConfig、SessionServer 和 TraceStore。保持默认关闭。运行 tests/plugins/mini_agent/test_bridge.py、tests/rl/test_trace_sessions_v3.py 和 tests/rl/test_session_server_multimodal.py。任务提示词由 Harness 提供。

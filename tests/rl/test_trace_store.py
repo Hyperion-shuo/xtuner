@@ -10,6 +10,13 @@ TestTextPrefix —— search_text 文本查询与原路径的等价性（PR #248
     TextPrefix 保留最近一段的 shared_stop_text，并与 slice_delta_after_prefix 联动切分 delta。
 TestRolloutTraceCleanup —— session 释放与 ObjectRef 清理行为
 TestRolloutTraceStore —— store actor 的 session 生命周期与引用递归释放、commit_turn 原子写守卫
+TestShardedTraceStore —— XTUNER_TRACE_STORE_SHARDS 分片句柄、确定性路由与启动期发现
+- test_sharded_discovery_requires_complete_set_and_matches_declared_count 检查分片未到齐时的只读发现。
+- test_single_shard_returns_raw_actor_handle 验证单分片返回原生句柄。
+- test_multi_shard_routing_search_commit_fanout_and_reconnect 验证查询、提交、导出、释放和重连。
+- test_unset_env_attaches_to_existing_shards_without_orphan_and_explicit_mismatch_fails 验证部署配置一致性。
+- test_release_sessions_preserves_integer_ids_and_discards_late_commits 验证批量释放和迟到提交。
+- test_shard_routing_is_deterministic_across_processes 验证不同进程对同一会话的路由一致。
 TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导出行为
 - test_exports_committed_segments_in_order:
     同一 session 的多个 segment 按写入顺序拼接导出,无 MoE 时 routed_experts 为 None。
@@ -28,8 +35,15 @@ TestExportPartialTrainingTrace —— export_partial_training_trace 的部分导
 """
 
 import asyncio
+import json
+import os
+import subprocess
+import sys
 import time
 import unittest
+import uuid
+import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
@@ -39,10 +53,12 @@ from ray import cloudpickle
 from xtuner.v1.rl.rollout import trace_store as trace_store_module
 from xtuner.v1.rl.rollout.trace_store import (
     RolloutTraceStore,
+    ShardedTraceStoreHandle,
     TextPrefix,
     TokenizedSegment,
     _free_ray_refs,
     get_existing_store,
+    get_store,
     release_and_discard_rollout_groups,
     release_existing_sessions,
     slice_delta_after_prefix,
@@ -365,6 +381,292 @@ class TestRolloutTraceStore(unittest.TestCase):
             self.assertEqual(reuse_trace["labels"], [-100, -100, 3])
         finally:
             ray.kill(store)
+
+
+class TestShardedTraceStore(unittest.TestCase):
+    """XTUNER_TRACE_STORE_SHARDS 分片句柄、确定性路由与启动期发现。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.started_ray = False
+        try:
+            if not ray.is_initialized():
+                ray.init(address="local", num_cpus=1, include_dashboard=False, ignore_reinit_error=True)
+                cls.started_ray = True
+        except Exception as exc:
+            raise unittest.SkipTest(f"Ray init failed for trace-store tests: {exc}") from exc
+
+    @classmethod
+    def tearDownClass(cls):
+        if cls.started_ray and ray.is_initialized():
+            ray.shutdown()
+
+    def setUp(self):
+        self.previous_shards = os.environ.get("XTUNER_TRACE_STORE_SHARDS")
+        self.previous_namespace = trace_store_module._STORE_NAMESPACE
+        self.previous_cache = trace_store_module._handle_cache
+        self.namespace = f"test_sharded_{uuid.uuid4().hex[:8]}"
+        trace_store_module._STORE_NAMESPACE = self.namespace
+        trace_store_module._handle_cache = None
+        self._created_shards = []
+
+    def tearDown(self):
+        try:
+            for shard in self._created_shards:
+                try:
+                    ray.kill(shard, no_restart=True)
+                except Exception:
+                    pass
+            # The unique namespace contains only actors created by this test.
+            try:
+                for entry in ray.util.list_named_actors(all_namespaces=True):
+                    if entry.get("namespace") != self.namespace:
+                        continue
+                    try:
+                        shard = ray.get_actor(entry["name"], namespace=self.namespace)
+                        ray.kill(shard, no_restart=True)
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        finally:
+            trace_store_module._STORE_NAMESPACE = self.previous_namespace
+            trace_store_module._handle_cache = self.previous_cache
+            if self.previous_shards is None:
+                os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+            else:
+                os.environ["XTUNER_TRACE_STORE_SHARDS"] = self.previous_shards
+
+    def _track_store(self, store) -> None:
+        if isinstance(store, ShardedTraceStoreHandle):
+            self._created_shards.extend(store._shards)
+        else:
+            self._created_shards.append(store)
+
+    def _named_actors_in_namespace(self) -> set[str]:
+        return {
+            entry["name"]
+            for entry in ray.util.list_named_actors(all_namespaces=True)
+            if entry.get("namespace") == self.namespace
+        }
+
+    def test_sharded_discovery_requires_complete_set_and_matches_declared_count(self):
+        # 仅注册四个分片中的两个时，发现接口不能返回或缓存不完整的句柄。
+        shard0 = SimpleNamespace(shard_count=SimpleNamespace(remote=lambda: "count-ref"))
+        shard1 = SimpleNamespace()
+        actors = {"rollout_trace_store": shard0, "rollout_trace_store_shard_1": shard1}
+
+        def fake_get_actor(name, namespace=None):
+            if name in actors:
+                return actors[name]
+            raise ValueError(f"missing {name}")
+
+        with (
+            patch.object(ray, "is_initialized", return_value=True),
+            patch.object(ray, "get_actor", side_effect=fake_get_actor),
+            patch.object(ray, "get", return_value=4),
+        ):
+            os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+            self.assertIsNone(get_existing_store())
+            self.assertIsNone(trace_store_module._handle_cache)
+
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+            self.assertIsNone(get_existing_store())
+            self.assertIsNone(trace_store_module._handle_cache)
+
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = "2"
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_existing_store()
+            self.assertIsNone(trace_store_module._handle_cache)
+
+    def test_single_shard_returns_raw_actor_handle(self):
+        # 单分片兼容依赖原生 Ray ActorHandle 的调用方。
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "1"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ray.actor.ActorHandle)
+        ray.get(store.release_all.remote())
+
+    def test_multi_shard_routing_search_commit_fanout_and_reconnect(self):
+        # 同一会话的提交、查找和导出落在同一分片，批量释放按输入顺序返回。
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        self.assertEqual(len(store._shards), 4)
+
+        sids = [f"shard-session-{i:02d}" for i in range(24)]
+        for sid in sids:
+            self.assertIs(store._shard_for(sid), store._shards[zlib.crc32(sid.encode("utf-8")) % 4])
+            ray.get(store.insert.remote(sid, f"root-{sid}", TokenizedSegment(text=sid, token_ids=[1, 2])))
+        counts = [len(ray.get(shard.list_sessions.remote())) for shard in store._shards]
+        self.assertEqual(sum(counts), len(sids))
+        self.assertGreater(sum(count > 0 for count in counts), 1)
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote())), sorted(sids))
+
+        # search_text routes to the owning shard and returns compact text facts.
+        sid = sids[0]
+        root = f"root-{sid}"
+        prefix = ray.get(store.search_text.remote(sid, root + "more", "prepare"))
+        self.assertEqual((prefix.matched_chars, prefix.token_count, prefix.routed), (len(root), 2, False))
+        self.assertEqual(unpack_token_ids(prefix.token_ids_bytes), [1, 2])
+
+        # commit_turn routes atomically to the same shard.
+        ray.get(
+            store.commit_turn.remote(
+                sid,
+                root + "delta",
+                TokenizedSegment(text="delta", token_ids=[3], labels=[-100], logprobs=[0.0]),
+                "resp",
+                TokenizedSegment(
+                    text="resp",
+                    token_ids=[4],
+                    labels=[4],
+                    logprobs=[-0.1],
+                    request_id="req-1",
+                    model_step=0,
+                    tools=[{"function": {"name": "read"}}],
+                    finish_reason="stop",
+                ),
+                expected_matched_len=len(root),
+                expected_prefix_len=2,
+                require_complete_experts=False,
+            )
+        )
+        trace = ray.get(store.export_partial_training_trace.remote(sid))
+        self.assertEqual(trace["input_ids"], [1, 2, 3, 4])
+        # 按关键字或位置传入 SID 时，完整和部分导出应看到同一条已提交路径。
+        full = ray.get(store.export_training_trace.remote(session_id=sid, prompt_text=root + "deltaresp"))
+        self.assertEqual(trace, full)
+
+        self.assertEqual(ray.get(store.release_sessions.remote(sids[:12])), sids[:12])
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote())), sorted(sids[12:]))
+        self.assertIsNone(ray.get(store.release_all.remote()))
+
+        # Reconnect from a clean cache via env var, via unset env, and via discovery.
+        trace_store_module._handle_cache = None
+        reconnected = get_existing_store()
+        self.assertIsInstance(reconnected, ShardedTraceStoreHandle)
+        self.assertEqual(len(reconnected._shards), 4)
+        self.assertEqual(
+            [shard._actor_id for shard in reconnected._shards], [shard._actor_id for shard in store._shards]
+        )
+        os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+        trace_store_module._handle_cache = None
+        attached = get_store()
+        self.assertIsInstance(attached, ShardedTraceStoreHandle)
+        self.assertEqual([shard._actor_id for shard in attached._shards], [shard._actor_id for shard in store._shards])
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "3"
+        trace_store_module._handle_cache = None
+        with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+            get_existing_store()
+        self.assertIsNone(trace_store_module._handle_cache)
+
+    def test_unset_env_attaches_to_existing_shards_without_orphan_and_explicit_mismatch_fails(self):
+        # 环境未声明分片数时跟随现有部署，显式冲突必须报错。
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        expected_names = {
+            "rollout_trace_store",
+            *(f"rollout_trace_store_shard_{i}" for i in range(1, 4)),
+        }
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+        # A fresh process with XTUNER_TRACE_STORE_SHARDS unset attaches to the
+        # existing 4-shard deployment instead of creating an orphan singleton.
+        os.environ.pop("XTUNER_TRACE_STORE_SHARDS", None)
+        trace_store_module._handle_cache = None
+        attached = get_store()
+        self.assertIsInstance(attached, ShardedTraceStoreHandle)
+        self.assertEqual(len(attached._shards), 4)
+        self.assertEqual([shard._actor_id for shard in attached._shards], [shard._actor_id for shard in store._shards])
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+        ray.get(attached.insert.remote("p1-1", "root", TokenizedSegment(text="root", token_ids=[1, 2])))
+        self.assertIn("p1-1", ray.get(store.list_sessions.remote()))
+
+        trace_store_module._handle_cache = None
+        existing = get_existing_store()
+        self.assertIsInstance(existing, ShardedTraceStoreHandle)
+        self.assertEqual([shard._actor_id for shard in existing._shards], [shard._actor_id for shard in store._shards])
+
+        for mismatch in ("1", "3"):
+            os.environ["XTUNER_TRACE_STORE_SHARDS"] = mismatch
+            trace_store_module._handle_cache = None
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_store()
+            trace_store_module._handle_cache = None
+            with self.assertRaisesRegex(ValueError, "shard count mismatch"):
+                get_existing_store()
+            self.assertIsNone(trace_store_module._handle_cache)
+        self.assertEqual(self._named_actors_in_namespace(), expected_names)
+
+    def test_release_sessions_preserves_integer_ids_and_discards_late_commits(self):
+        # 数值和字符串 ID 独立释放，丢弃后的迟到请求不能复活会话。
+        os.environ["XTUNER_TRACE_STORE_SHARDS"] = "4"
+        store = get_store()
+        self._track_store(store)
+        self.assertIsInstance(store, ShardedTraceStoreHandle)
+        session_ids = [17, "17", 18, 19]
+        for sid in session_ids:
+            ray.get(store.insert.remote(sid, "root", TokenizedSegment(text=str(sid), token_ids=[1, 2])))
+        self.assertEqual(sorted(ray.get(store.list_sessions.remote()), key=str), sorted(session_ids, key=str))
+
+        released = ray.get(store.release_sessions.remote(session_ids, discard=True))
+        self.assertEqual(released, session_ids)
+        self.assertEqual([type(sid) for sid in released], [type(sid) for sid in session_ids])
+        self.assertEqual(ray.get(store.list_sessions.remote()), [])
+
+        delta = TokenizedSegment(text="delta", token_ids=[3], labels=[-100], logprobs=[0.0])
+        response = TokenizedSegment(
+            text="resp",
+            token_ids=[4],
+            labels=[4],
+            logprobs=[-0.1],
+            request_id="late",
+            model_step=0,
+            finish_reason="stop",
+        )
+        self.assertIsNone(
+            ray.get(
+                store.commit_turn.remote(
+                    17,
+                    "rootdelta",
+                    delta,
+                    "resp",
+                    response,
+                    expected_matched_len=0,
+                    expected_prefix_len=0,
+                )
+            )
+        )
+        self.assertEqual(ray.get(store.list_sessions.remote()), [])
+
+    def test_shard_routing_is_deterministic_across_processes(self):
+        # 不同 PYTHONHASHSEED 的解释器对同一组 SID 必须得出相同路由。
+        repo_root = Path(trace_store_module.__file__).resolve().parents[4]
+        env = os.environ.copy()
+        env["PYTHONHASHSEED"] = "987654321"
+        env["CUDA_VISIBLE_DEVICES"] = ""
+        env["PYTHONPATH"] = os.pathsep.join([str(repo_root), str(repo_root / "plugins"), env.get("PYTHONPATH", "")])
+        sids = [f"shard-session-{i:02d}" for i in range(24)]
+        script = (
+            "import json, sys; "
+            "from xtuner.v1.rl.rollout.trace_store import _session_shard_index; "
+            "print(json.dumps([_session_shard_index(sid, 4) for sid in json.loads(sys.argv[1])]))"
+        )
+        completed = subprocess.run(
+            [sys.executable, "-c", script, json.dumps(sids)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        indices = json.loads(completed.stdout.strip().splitlines()[-1])
+        self.assertEqual(indices, [zlib.crc32(sid.encode("utf-8")) % 4 for sid in sids])
 
 
 class TestExportPartialTrainingTrace(unittest.TestCase):

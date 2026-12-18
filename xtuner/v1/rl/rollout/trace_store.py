@@ -1,4 +1,6 @@
+import os
 import time
+import zlib
 from array import array
 from bisect import bisect_right
 from dataclasses import dataclass, field
@@ -545,12 +547,17 @@ class RolloutTraceStore:
     """Actor for managing trace stores (Tries) across different rollout
     sessions."""
 
-    def __init__(self):
+    def __init__(self, shard_count: int = 1):
         """Initialize the rollout trace store actor."""
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
         self._discarded_sessions: set[str] = set()
+        self._shard_count = int(shard_count)
+
+    def shard_count(self) -> int:
+        """Return the declared shard count of this store deployment."""
+        return self._shard_count
 
     def export_session(
         self,
@@ -1266,54 +1273,207 @@ class RolloutTraceStore:
         return [self.objects[key] for key in keys if key in self.objects]
 
 
-def get_store():
-    """Process-local cached handle to the singleton store actor.
+_SESSION_SHARD_METHODS = frozenset(
+    {
+        "search",
+        "search_text",
+        "insert",
+        "commit_turn",
+        "export_session",
+        "export_training_trace",
+        "export_partial_training_trace",
+        "keys",
+        "release",
+        "get_or_create",
+        "continuation_path",
+        "get_turn_tokens",
+        "find_multimodal_prefix",
+        "find_multimodal_text_prefix",
+        "_match_nodes",
+    }
+)
+_FANOUT_SHARD_METHODS = frozenset({"release_sessions", "list_sessions", "release_all", "get_objects"})
+_ALL_SHARD_METHODS = _SESSION_SHARD_METHODS | _FANOUT_SHARD_METHODS
 
-    Fast path: ``ray.get_actor`` from the fixed XTuner rollout namespace if
-    another caller has already created it. Slow path: create the actor under
-    the reserved ``(namespace, name)`` pair; race with concurrent creators is
-    handled by catching the "name already taken" ValueError and re-looking-up.
+
+def _configured_shard_count() -> int | None:
+    raw = os.environ.get("XTUNER_TRACE_STORE_SHARDS")
+    if raw is None:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}") from exc
+    if count < 1:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}")
+    return count
+
+
+def _shard_actor_name(index: int) -> str:
+    return _STORE_NAME if index == 0 else f"{_STORE_NAME}_shard_{index}"
+
+
+def _session_shard_index(session_id: Any, num_shards: int) -> int:
+    return zlib.crc32(str(session_id).encode("utf-8")) % num_shards
+
+
+@ray.remote(num_cpus=0)
+def _reduce_shard_results(*chunks: Any, ordered_ids: list[Any] | None = None) -> Any:
+    """Combine parallel shard RPC results while preserving contract types."""
+    if ordered_ids is not None:
+        released: set[Any] = set()
+        for chunk in chunks:
+            released.update(chunk)
+        return [sid for sid in ordered_ids if sid in released]
+    if all(chunk is None for chunk in chunks):
+        return None
+    merged: list[Any] = []
+    for chunk in chunks:
+        merged.extend(chunk)
+    return merged
+
+
+class _ShardedMethod:
+    def __init__(self, handle: "ShardedTraceStoreHandle", name: str):
+        self._handle = handle
+        self._name = name
+
+    def remote(self, *args, **kwargs):
+        return self._handle._remote(self._name, args, kwargs)
+
+
+class ShardedTraceStoreHandle:
+    """Thin cross-node sharded handle matching ``RolloutTraceStore``'s RPC
+    surface."""
+
+    def __init__(self, shards: Sequence[Any]):
+        self._shards = tuple(shards)
+        if not self._shards:
+            raise ValueError("ShardedTraceStoreHandle requires at least one shard")
+
+    def _shard_for(self, session_id: Any):
+        return self._shards[_session_shard_index(session_id, len(self._shards))]
+
+    def _remote(self, name: str, args: tuple, kwargs: dict):
+        if name in _SESSION_SHARD_METHODS:
+            session_id = args[0] if args else kwargs["session_id"]
+            return getattr(self._shard_for(session_id), name).remote(*args, **kwargs)
+        if name == "release_sessions":
+            session_ids = list(args[0] if args else kwargs["session_ids"])
+            discard = kwargs.get("discard", False)
+            ordered = list(dict.fromkeys(session_ids))
+            if not ordered:
+                return ray.put([])
+            buckets: list[list[Any]] = [[] for _ in self._shards]
+            for sid in ordered:
+                # Only the routing index stringifies the ID; buckets keep original types.
+                buckets[_session_shard_index(sid, len(self._shards))].append(sid)
+            refs = [
+                shard.release_sessions.remote(bucket, discard=discard)
+                for shard, bucket in zip(self._shards, buckets)
+                if bucket
+            ]
+            if len(refs) == 1:
+                return refs[0]
+            return _reduce_shard_results.remote(*refs, ordered_ids=ordered)
+        if name == "list_sessions":
+            refs = [shard.list_sessions.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "release_all":
+            refs = [shard.release_all.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "get_objects":
+            keys = list(args[0] if args else kwargs["keys"])
+            refs = [shard.get_objects.remote(keys) for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        raise AttributeError(name)
+
+    def __getattr__(self, name: str):
+        if name in _ALL_SHARD_METHODS:
+            return _ShardedMethod(self, name)
+        raise AttributeError(name)
+
+
+def _alive_cpu_node_ids() -> list[str]:
+    nodes = [node for node in ray.nodes() if node.get("Alive")]
+    cpu_nodes = [node["NodeID"] for node in nodes if node.get("Resources", {}).get("CPU", 0) > 0]
+    return sorted(cpu_nodes) or sorted(node["NodeID"] for node in nodes)
+
+
+def _validate_declared_shard_count(shard0: Any, expected: int | None) -> int:
+    declared = int(ray.get(shard0.shard_count.remote()))
+    if declared < 1:
+        raise ValueError(f"RolloutTraceStore shard 0 reported invalid shard_count={declared}")
+    if expected is not None and declared != expected:
+        raise ValueError(f"RolloutTraceStore shard count mismatch: configured {expected}, cluster declared {declared}")
+    return declared
+
+
+def _get_or_create_shard(index: int, *, shard_count: int, node_ids: list[str]) -> Any:
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    options: dict[str, Any] = {
+        "name": _shard_actor_name(index),
+        "namespace": _STORE_NAMESPACE,
+        "get_if_exists": True,
+    }
+    if node_ids:
+        options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+            node_id=node_ids[index % len(node_ids)], soft=True
+        )
+    actor_class: Any = RolloutTraceStore
+    return actor_class.options(**options).remote(shard_count=shard_count)
+
+
+def _connect_or_spawn_shards(shard0: Any, declared: int) -> tuple[Any, ...]:
+    node_ids = _alive_cpu_node_ids()
+    shards = [shard0]
+    for index in range(1, declared):
+        shards.append(_get_or_create_shard(index, shard_count=declared, node_ids=node_ids))
+    return tuple(shards)
+
+
+def _discover_existing_shards(shard0: Any, declared: int) -> list[Any]:
+    """Attach only when shard 0's declared shard set is completely present."""
+    shards = [shard0]
+    for index in range(1, declared):
+        try:
+            shards.append(ray.get_actor(_shard_actor_name(index), namespace=_STORE_NAMESPACE))
+        except ValueError:
+            return []
+    return shards
+
+
+def get_store():
+    """Process-local cached handle to the store actor(s).
+
+    Shard 0 always uses the reserved ``(namespace, name)`` pair; additional
+    shards are named ``<store>_shard_<i>``. ``get_if_exists=True`` attaches to
+    an existing deployment atomically, while an explicit
+    ``XTUNER_TRACE_STORE_SHARDS`` must match its declared shard count. A
+    single-shard deployment returns the raw ``ActorHandle`` with no wrapper.
 
     Returns:
-        ActorHandle: Handle to the ``RolloutTraceStore`` actor.
+        ActorHandle: Handle to the ``RolloutTraceStore`` actor (or sharded handle).
     """
     global _handle_cache
     if _handle_cache is not None:
         return _handle_cache
 
-    try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
+    configured = _configured_shard_count()
+    node_ids = _alive_cpu_node_ids()
+    shard0 = _get_or_create_shard(0, shard_count=configured or 1, node_ids=node_ids)
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    if declared == 1:
+        _handle_cache = shard0
         return _handle_cache
-    except ValueError:
-        pass
-
-    import time as _time
-
-    for attempt in range(10):
-        try:
-            _handle_cache = RolloutTraceStore.options(
-                name=_STORE_NAME,
-                namespace=_STORE_NAMESPACE,
-            ).remote()
-            return _handle_cache
-        except ValueError as exc:
-            try:
-                _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-                return _handle_cache
-            except ValueError:
-                get_logger().debug(f"RolloutTraceStore bootstrap retry {attempt}: {exc}")
-                _time.sleep(0.2 * (attempt + 1))
-                continue
-
-    raise RuntimeError(
-        f"RolloutTraceStore: failed to acquire named actor "
-        f"{_STORE_NAME!r} in namespace {_STORE_NAMESPACE!r} after retries"
-    )
+    _handle_cache = ShardedTraceStoreHandle(_connect_or_spawn_shards(shard0, declared))
+    return _handle_cache
 
 
 # reasoning rl may be not initialized
 def get_existing_store():
-    """Return the existing singleton store actor without creating one."""
+    """Return the existing store handle without creating actors."""
     global _handle_cache
     if not ray.is_initialized():
         _handle_cache = None
@@ -1321,10 +1481,19 @@ def get_existing_store():
     if _handle_cache is not None:
         return _handle_cache
 
+    configured = _configured_shard_count()
     try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
+        shard0 = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
     except ValueError:
         return None
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    if declared == 1:
+        _handle_cache = shard0
+        return _handle_cache
+    shards = _discover_existing_shards(shard0, declared)
+    if not shards:
+        return None
+    _handle_cache = ShardedTraceStoreHandle(shards)
     return _handle_cache
 
 

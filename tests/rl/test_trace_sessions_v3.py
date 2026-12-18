@@ -2,7 +2,7 @@
 
 - TestAssistantContinuation
   - test_continuation 验证准备结果复用与回退时的父请求匹配、工具参数、真实输入、掩码和跨版本轨迹。
-  - test_shared_stop_continuation 验证工具停止符去重后续写仍挂在截断父轮下。
+  - test_shared_stop_continuation 验证单 Actor 和分片模式下工具停止符去重后续写仍挂在截断父轮下。
 """
 
 from uuid import uuid4
@@ -12,7 +12,12 @@ import pytest
 import ray
 from mini_agent import Failure
 
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment, slice_delta_after_prefix
+from xtuner.v1.rl.rollout.trace_store import (
+    RolloutTraceStore,
+    ShardedTraceStoreHandle,
+    TokenizedSegment,
+    slice_delta_after_prefix,
+)
 
 
 @pytest.fixture(scope="module")
@@ -30,10 +35,12 @@ def cpu_ray():
 
 
 @pytest.fixture
-def store(cpu_ray):
-    actor = RolloutTraceStore.remote()
-    yield actor
-    ray.kill(actor, no_restart=True)
+def store(cpu_ray, request):
+    count = getattr(request, "param", 1)
+    actors = [RolloutTraceStore.remote(shard_count=count) for _ in range(count)]
+    yield actors[0] if count == 1 else ShardedTraceStoreHandle(actors)
+    for actor in actors:
+        ray.kill(actor, no_restart=True)
 
 
 def segment(text, tokens, rid, step, *, assistant=False, logprobs=None, expert=None):
@@ -467,6 +474,7 @@ def test_legacy_strict_and_partial_exports_share_the_same_trie(store):
 class TestAssistantContinuation:
     """验证同一会话内的原始采样、输入掩码和跨版本路由。"""
 
+    @pytest.mark.parametrize("store", [1, 4], indirect=True)
     def test_shared_stop_continuation(self, store) -> None:
         # 工具停止符已由模型生成，下一轮只编码回执，但树边仍保留模板的换行和停止符。
         stop = "<|observation|>"

@@ -18,3 +18,17 @@
 含图片的请求保留图文路径。原始 `search` 和训练导出 `export_session` 接口不变。训练日志 `train_rollout_*.jsonl` 的 `agent.request_ids` 记录当前分段的请求路径，缺少来源时为 `null`。
 
 回归见 `tests/rl/test_trace_sessions_v3.py::TestAssistantContinuation`、`tests/rl/test_trace_store.py::TestTextPrefix`、`tests/rl/test_session_server_trace.py` 和 `tests/rl/test_session_server_multimodal.py::TestMultimodalTITO`。
+
+## 按会话分片
+
+新部署默认使用单个 Ray Actor。需要 4 个分片时，在启动训练和 Ray worker 之前设置以下环境变量。
+
+```bash
+export XTUNER_TRACE_STORE_SHARDS=4
+```
+
+训练进程在启动时调用 `get_store()`。分片 0 沿用原来的 Actor 名称，记录本次部署的分片数。新进程未指定分片数时跟随已有部署，显式指定不同的值会报错。设为 `1` 时使用原生 ActorHandle。进程会缓存句柄，变更分片数需要新建部署。清理路径使用 `get_existing_store()`，不会创建 Actor，也不会缓存未集齐的分片。
+
+多分片按可用 CPU 节点轮转设置软亲和性。用 `crc32(str(session_id).encode("utf-8")) % 分片数` 选择 Actor。同一会话的查询、提交、`continuation_path` 续写、导出和释放落在同一棵树上。单条长会话仍由一个 Actor 处理。批量释放按分片并发执行，按输入顺序返回已释放的不同 ID，保留 ID 原始类型。
+
+运行 `tests/rl/test_trace_store.py::TestShardedTraceStore` 检查创建、发现、重连与批量释放。`tests/rl/test_trace_sessions_v3.py::TestAssistantContinuation::test_shared_stop_continuation` 在单 Actor 和四分片下验证续写的树路径、采样 token、掩码与请求来源。
