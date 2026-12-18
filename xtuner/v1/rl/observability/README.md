@@ -13,6 +13,8 @@ flowchart LR
     E --> F["只读汇总与 SID 诊断"]
 ```
 
+整组准入事件按 `(run_id, data.group_decision_id)` 去重。同组分支和成员共享首个可观测 SID。不同任务可以复用 `group_id`，旧事件缺少整组标识时跳过整组统计。
+
 ## 使用
 
 在训练使用的 Python 环境和 XTuner `PYTHONPATH` 下运行；输入目录可以包含多级实验日志目录。输出到操作者可写的位置，无需修改集群产生的日志。

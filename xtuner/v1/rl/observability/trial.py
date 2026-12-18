@@ -109,6 +109,9 @@ def record_admission_decision(
         ref = state.extra_fields.get("rollout_observation")
         if ref is not None and state.session_id is not None:
             by_session.setdefault(str(state.session_id), (ref, []))[1].append(state)
+    if stage == "group" and by_session and reason in ("accepted", "same_reward", "too_few_attempts"):
+        # 多任务可以复用 group_id。同一次整组裁决的成员共用首个可观测 SID。
+        attributes["group_decision_id"] = next(iter(by_session))
     for ref, parts in by_session.values():
         versions = [value for part in parts for value in (part.response_model_steps or [])]
         if versions:

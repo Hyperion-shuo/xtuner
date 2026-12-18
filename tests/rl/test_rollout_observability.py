@@ -194,3 +194,24 @@ def test_report_exposes_missing_terminal_when_observation_ends_inside_utf8(tmp_p
     assert report["execution"]["attempts"]["finished"] == 0
     assert report["coverage"]["malformed_lines"] == 1
     assert report["coverage"]["missing_terminals"] == 1
+
+
+def test_group_decision_id_distinguishes_reused_group_numbers(tmp_path):
+    from xtuner.v1.rl.observability import record_admission_decision
+
+    for first in (10, 20):
+        states = []
+        for sid in (first, first, first + 1):
+            obs = Observation(tmp_path, {"run_id": "run", "session_id": str(sid), "group_id": 0})
+            states.append(
+                RolloutState(
+                    group_id=0,
+                    rollout_id=0,
+                    session_id=sid,
+                    message=[{"role": "user", "content": "task"}],
+                    extra_fields={"rollout_observation": obs.to_dict()},
+                )
+            )
+        record_admission_decision(states, stage="group", accepted=True, reason="accepted")
+    rows = [json.loads(line) for path in tmp_path.glob("events.*.jsonl") for line in path.read_text().splitlines()]
+    assert [e["data"]["group_decision_id"] for e in rows] == ["10", "10", "20", "20"]
