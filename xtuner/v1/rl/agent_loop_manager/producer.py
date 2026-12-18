@@ -417,6 +417,20 @@ class AsyncProduceStrategy(ProduceStrategy):
     async def close(self) -> None:
         await self._pending_tasks.close()
 
+    async def reap_flex(self):
+        if not self._retain_live_tasks or self.enable_partial_rollout or self.tail_batch_trigger_size != -1:
+            raise RuntimeError("Flex16 requires cross-weight live tasks, no partial or expired replay")
+        await await_cancellable_tasks(await self._pending_tasks.claim_ready())
+
+    async def refill_flex(self, ctx, limit):
+        async def spawn():
+            return create_task(ctx.produce_group(sample_expired=False, enable_partial_rollout=False))
+
+        while await self._pending_tasks.schedule_one(
+            max_pending=limit, should_abort=lambda: False, spawn_one=spawn
+        ):
+            pass
+
     async def produce_batch(self, ctx: ProduceContext) -> None:
         if ctx.task_name not in ctx.progress.target_samples:
             raise KeyError(f"ProduceProgress.target_samples missing task_name={ctx.task_name!r}")

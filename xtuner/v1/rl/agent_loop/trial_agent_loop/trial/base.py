@@ -129,6 +129,8 @@ class Budgets:
     # None preserves the existing request budget; platform RPCs use request.
     model_request: float | None = None
     ready: float | None = None  # None retains the attempt limit for existing recipes.
+    # Model retirement may overlap a sealed generation barrier. Keep sandbox RPCs independent.
+    model_settlement: float | None = None
 
 
 @dataclass(frozen=True)
@@ -148,15 +150,18 @@ class TrialContext:
     async def finish_session(self) -> None:
         # 上下文只携带可序列化的 actor 句柄；不传捕获父端 self/HTTP client 的闭包。
         try:
-            async with asyncio.timeout(self.budgets.request):
-                await self.rollout_ctl.finish_agent_session.remote(self.session_id, self.budgets.request)
+            timeout = self.budgets.model_settlement
+            if timeout is None:
+                timeout = self.budgets.request
+            async with asyncio.timeout(timeout):
+                await self.rollout_ctl.finish_agent_session.remote(self.session_id, timeout)
         except Exception as exc:
             record_production_exception(
                 exc, phase="model/settle", ctx=self, isolation={"model_session": "unconfirmed"}
             )
             if not isinstance(exc, TimeoutError):
                 raise
-            raise RuntimeError(f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out") from None
+            raise RuntimeError(f"MODEL_UNSETTLED: session {self.session_id} settlement RPC timed out after {timeout}s") from None
 
 
 @dataclass(frozen=True)

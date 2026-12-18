@@ -41,6 +41,7 @@ from .producer import (
     SyncProduceStrategyConfig,
 )
 from .sampler import Sampler, SamplerConfig
+from .flex_window import FlexWindow
 
 
 if TYPE_CHECKING:
@@ -229,6 +230,7 @@ class AgentLoopManager:
         self.name = task_runners[0].task_name if len(task_runners) == 1 else "multi_task"
         self.logger = get_logger() if logger is None else logger
         self.task_names = [task.task_name for task in task_runners]
+        self._flex = FlexWindow()
         # One stable production ledger for the manager lifetime. Windows update targets and the consume step;
         # groups delivered after a window returns add their increments to the next report.
         self._produce_progress = ProduceProgress.build(
@@ -290,10 +292,10 @@ class AgentLoopManager:
             for task in self.task_runners
         }
         produce_start = time.perf_counter()
-        await await_cancellable_tasks(
-            cast(ProduceStrategy, task.produce_strategy).produce_batch(contexts[task.task_name])
-            for task in active_tasks
+        current_sizes = await self._flex.fill(
+            active_tasks, contexts, self.replay_buffer, current_sizes, train_step, self.logger
         )
+        progress.target_samples.update(current_sizes)
         progress.add_produce_time(time.perf_counter() - produce_start)
 
         await self._rollout_controller.pause_generation.remote()  # type: ignore[attr-defined]
@@ -320,6 +322,7 @@ class AgentLoopManager:
         )
 
         # Later deliveries (training/sync window) are evaluated against the next consume step.
+        self._flex.record(current_sizes, result.rollout_states, self.logger)
         progress.next_consumer_step = train_step + 1
         self.logger.info(
             f"[AgentLoopManager][{self.name}] produce_batch done "
@@ -381,6 +384,7 @@ class AgentLoopManager:
                 {
                     # 完整组 Task 存档格式标识；恢复时先验证，旧格式直接拒绝。
                     "group_task_lifecycle_version": 1,
+                    "flex16": self._flex.snapshot(),
                     "model_step": model_step,
                     "replay_buffer_saved": not no_save_replay_buffer,
                 },
@@ -394,6 +398,7 @@ class AgentLoopManager:
         with state_path.open("r") as f:
             manager_state = json.load(f)
         # 在恢复任何数据前拒绝旧格式，不补字段、不转换。
+        self._flex.restore(manager_state.get("flex16"))
         if manager_state.get("group_task_lifecycle_version") != 1:
             raise ValueError("Only complete-group checkpoint version 1 is supported")
         for task in self.task_runners:

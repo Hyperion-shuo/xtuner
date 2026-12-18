@@ -173,14 +173,17 @@ def cancel_trial(original: asyncio.Future | ray.ObjectRef) -> None:
         original.cancel()
 
 
-async def settle_trial(work: asyncio.Task, ctx: TrialContext, dispatch_mode: Literal["local", "ray_task"]):
+async def settle_trial(
+    work: asyncio.Task, ctx: TrialContext, dispatch_mode: Literal["local", "ray_task"], *, cancelling: bool = False
+):
     """Retain both execution and model settlement through repeated
     cancellation.
 
-    Local model settlement runs concurrently to unblock pending requests. Ray must first finish the original remote
-    Trial and its finally before the parent performs fallback route retirement. Neither path drops true errors.
+    On cancellation a remote trial can be waiting for a sealed request gate that will never reopen.
+    Retire its session concurrently to wake those waiters. Still join the original remote cleanup and the
+    settlement RPC, preserving both errors. A normal Ray trial owns its session until work completes.
     """
-    if dispatch_mode == "local":
+    if dispatch_mode == "local" or cancelling:
         model_close = asyncio.create_task(ctx.finish_session())
         work_result = await finish_owned(work)
     else:  # start_trial has already validated ray_task dispatch.
@@ -244,7 +247,8 @@ async def execute_trial(
     except BaseException as exc:
         outer_error = exc
     finally:
-        if not work.done():
+        cancelling = not work.done()
+        if cancelling:
             cancel_trial(work)
-        work_result, model_result = await settle_trial(work, ctx, dispatch_mode)
+        work_result, model_result = await settle_trial(work, ctx, dispatch_mode, cancelling=cancelling)
     return resolve_trial_result(work_result, model_result, outer_error, timeout_result)
