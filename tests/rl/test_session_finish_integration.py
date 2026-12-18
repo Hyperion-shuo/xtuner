@@ -881,3 +881,13 @@ def test_native_anthropic_context_rejection_is_safely_settled(cpu_ray_and_tokeni
             await get_store().release_sessions.remote(["native-rejected"])
 
     asyncio.run(scenario())
+
+
+def test_late_trace_writes_cannot_reopen_a_discarded_session(cpu_ray_and_tokenizer):
+    store = get_store()
+    sid = "discard-before-late-write"
+    ray.get(store.keys.remote(sid))
+    assert ray.get(store.release_sessions.remote([sid], discard=True)) == [sid]
+    ray.get(store.insert.remote(sid, "late", None))
+    assert ray.get(store.keys.remote(sid)) == []
+    assert sid not in ray.get(store.list_sessions.remote())

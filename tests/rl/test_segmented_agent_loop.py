@@ -148,6 +148,10 @@ def ship_test_runners():
 
 @asynccontextmanager
 async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=False):
+    # 各测试独立使用固定 SID 21/22，模块级 Ray Actor 会保留上一场测试的废弃记录。
+    store = get_store()
+    assert not await store.list_sessions.remote()
+    await store.release_all.remote()
     tokenizer = Tokenizer(
         WordLevel(
             {"<unk>": 0, "<eos>": 1, "ok": 2, "left": 3, "right": 4, "one": 5, "two": 6, "failure": 7, "silent": 8},
