@@ -1,7 +1,7 @@
 """Public Trie writes and observed exports preserve real sampling provenance.
 
 - TestAssistantContinuation
-  - test_continuation 验证已提交的父请求、真实输入、掩码和跨版本轨迹。
+  - test_continuation 验证准备结果复用与回退时的父请求匹配、工具参数、真实输入、掩码和跨版本轨迹。
   - test_shared_stop_continuation 验证工具停止符去重后续写仍挂在截断父轮下。
 """
 
@@ -495,10 +495,12 @@ class TestAssistantContinuation:
         assert trace["labels"] == [-100, 2, 154829, -100, 4, 5, -100, 7]
 
     @pytest.mark.parametrize("finish,output", [("stop", [11, 12]), ("length", [13]), ("stop", [])])
-    def test_continuation(self, store, finish, output):
+    @pytest.mark.parametrize("prepared", [False, True])
+    def test_continuation(self, store, finish, output, prepared):
         # 共享路径不能通过模板解码重建，跨 SID、未提交和不匹配父请求均失败。
         import asyncio
 
+        from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
         from xtuner.v1.rl.rollout.request_gate import RequestLease
         from xtuner.v1.rl.rollout.session_server import FMT_OPENAI, SessionServer
 
@@ -510,7 +512,7 @@ class TestAssistantContinuation:
                 return [9, 10]
 
             def apply_chat_template(self, history, **kwargs):
-                assert history == messages and kwargs["add_generation_prompt"]
+                assert history == canonicalize_messages_for_chat_template(messages) and kwargs["add_generation_prompt"]
                 return "P"
 
         server = SessionServer.__new__(SessionServer)
@@ -520,6 +522,20 @@ class TestAssistantContinuation:
         server.enable_return_routed_experts = True
         server.supports_routed_experts_start_len = True
         messages = [{"role": "user", "content": "prove"}, {"role": "assistant", "content": "ok"}]
+        if prepared:
+            # 模板把工具参数解析成对象，续写回执须保留调用方的原始字符串与空 content。
+            messages.extend(
+                [
+                    {
+                        "role": "assistant",
+                        "content": None,
+                        "tool_calls": [
+                            {"id": "t", "type": "function", "function": {"name": "bash", "arguments": '{"cmd":"pwd"}'}}
+                        ],
+                    },
+                    {"role": "tool", "tool_call_id": "t", "content": "/workspace"},
+                ]
+            )
         parent = [*messages, {"role": "assistant", "reasoning_content": "truncated", "content": ""}]
         body = dict(session_id="s", messages=messages, xt_continuation=dict(parent_id="r", suffix="close"))
 
@@ -528,7 +544,8 @@ class TestAssistantContinuation:
                 await server.on_request(body, FMT_OPENAI)
             server.allow_assistant_continuation = True
             initial = dict(session_id="s", messages=messages)
-            first = await server.on_request(initial, FMT_OPENAI)
+            state = {} if prepared else None
+            first = await server.on_request(initial, FMT_OPENAI, request_state=state)
             assert first["input_ids"] == [1, 2, 3, 4]
             sampled = [5, 6, 7, 8]
             await server.on_response(
@@ -546,6 +563,7 @@ class TestAssistantContinuation:
                 FMT_OPENAI,
                 initial,
                 forwarded_input_ids=first["input_ids"],
+                prepared=state["prepared"] if prepared else None,
                 lease=RequestLease("r", "s", 0, 3),
             )
             for bad in [
@@ -559,7 +577,7 @@ class TestAssistantContinuation:
             echoed = [{"role": "user", "content": "prove<end>"}]
             with pytest.raises(ValueError):
                 await server.on_request({**body, "messages": [*echoed, messages[1]]}, FMT_OPENAI)
-            echoed = [messages[0], {"role": "assistant", "content": "ok<end>"}]
+            echoed = [messages[0], {"role": "assistant", "content": "ok<end>"}, *messages[2:]]
             request = await server.on_request({**body, "messages": echoed}, FMT_OPENAI)
             assert echoed[1]["content"] == "ok<end>"
             assert request["input_ids"] == list(range(1, 11))

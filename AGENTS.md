@@ -41,7 +41,7 @@
 
 ### 文本前缀查询
 
-SessionServer 的普通文本查树使用 [search_text](xtuner/v1/rl/rollout/README.md)。保持原始 token、专家路由边界和图文前缀兼容性，避免在每轮 RPC 中传递父子节点引用。
+SessionServer 的普通文本轮使用 [search_text 与 commit_turn](xtuner/v1/rl/rollout/README.md)。同一请求持有租约时复用准备阶段的前缀，写入前校验字符数、token 数和增量专家路由。保持原始 token 和图文兼容性，模板规范化只用于渲染，保留续写需要的原始工具参数。回归见 tests/rl/test_trace_store.py 和 tests/rl/test_session_server_trace.py。
 
 ### 文本续写
 

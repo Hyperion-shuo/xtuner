@@ -3,6 +3,7 @@ import json
 import re
 import time
 from contextlib import asynccontextmanager, nullcontext
+from dataclasses import dataclass, replace
 from functools import cached_property, partial
 from http import HTTPStatus
 from pathlib import Path
@@ -59,6 +60,7 @@ from .trace_store import (
     _matches_multimodal_prefix_contract,
     get_store,
     slice_delta_after_prefix,
+    unpack_token_ids,
 )
 from .utils import routed_expert_row_count
 
@@ -430,6 +432,24 @@ def _strip_messages_stop_words(messages: list[dict], stop_words: tuple[str, ...]
     return cleaned
 
 
+@dataclass(frozen=True, slots=True)
+class _PreparedPrompt:
+    """Immutable prompt facts handed from ``on_request`` to ``on_response``.
+
+    ``prefix`` carries the compact ``TextPrefix`` with packed token bytes
+    stripped; multimodal-enabled servers additionally keep the pristine
+    prefix id list so the receipt check needs no second trie walk.
+    """
+
+    old_prompt: str
+    messages: list[dict[str, Any]]
+    tools: Any
+    prefix: TextPrefix
+    delta_text: str
+    delta_ids: list[int]
+    prefix_ids: list[int] | None = None
+
+
 def _anthropic_response_to_assistant_message(response: dict) -> dict:
     """Wrap an Anthropic ``MessagesResponse`` body as an anthropic-shaped
     assistant message.
@@ -719,6 +739,8 @@ class SessionServer:
             trace_enabled (bool): Whether the request should populate the
                 trace_store. Disabled when the caller sets
                 ``return_token_ids=False`` (evaluate path).
+            request_state (dict | None): Internal ``_forward_request`` hand-off
+                for the multimodal flag and frozen prompt facts.
 
         Returns:
             dict: The forward-ready request body. The wire shape still
@@ -788,35 +810,72 @@ class SessionServer:
         # an assistant text block (e.g. via ``include_stop_str_in_output``); if
         # the client echoes that block back to us, the chat template would emit
         # the stop word twice (or escape it) and break tokenization/prefix matching.
-        openai_messages = _strip_messages_stop_words(
-            canonicalize_messages_for_chat_template(openai_messages), self._active_stop_words
-        )
+        # 续写会按原始工具参数核对父轮。模板规范化只能作用于渲染副本。
+        openai_messages = _strip_messages_stop_words(openai_messages, self._active_stop_words)
 
         # The backend receives raw input_ids, so template options must already
         # be applied here and at both response cache boundaries below.
         prompt_text = self.tokenizer.apply_chat_template(
-            openai_messages,
+            canonicalize_messages_for_chat_template(openai_messages),
             tools=openai_tools,
             add_generation_prompt=True,
             tokenize=False,
             **resolve_render_options(req_body, fmt),
         )
 
-        # 2. Prefix-cache lookup. The delta tail is NOT persisted here: writing a
-        #    node before generation would leave it with ``expert_key=None`` (routed
-        #    experts don't exist yet), which is exactly the orphan the trace store
-        #    must never keep. ``delta_ids`` is only needed locally to build
-        #    ``input_ids``; ``on_response`` re-derives and persists the delta node
-        #    once its routed experts are known (single-phase write).
-        prefix = await self.store.search_text.remote(session_id, prompt_text, "prepare")
+        # 2. Prefix-cache lookup. The actor returns a compact ``TextPrefix``
+        #    (matched length, int32-packed token ids, routing completeness, and
+        #    on multimodal servers the TITO eligibility summary), never the Trie
+        #    graph. The delta tail is NOT persisted here: writing a node before
+        #    generation would leave it with ``expert_key=None`` (routed experts
+        #    don't exist yet), which is exactly the orphan the trace store must
+        #    never keep. Persist the delta with the reply once its routes are known.
+        use_mm_prepare = self.multimodal_trace_image_token_id is not None and request_state is not None
+        prefix = await self.store.search_text.remote(
+            session_id, prompt_text, "prepare_mm" if use_mm_prepare else "prepare"
+        )
         if prefix.matched_chars:
             get_logger().debug(f"Hit prefix cache for session {session_id}")
-        delta = slice_delta_after_prefix(prompt_text, prefix.matched_chars, prefix.shared_stop_text)
-        delta_ids = self.tokenizer.encode(delta, add_special_tokens=False) if delta else []
-        input_ids = prefix.token_ids + delta_ids
-        prefix_len = prefix.token_count if prefix.routed else 0
+        matched_len = prefix.matched_chars
+        prefix_len = prefix.token_count
+        all_have_experts = prefix.routed
+        delta_text = slice_delta_after_prefix(prompt_text, matched_len, prefix.shared_stop_text)
+        delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+        prefix_ids = unpack_token_ids(prefix.token_ids_bytes)
+        if use_mm_prepare:
+            # Keep ``prefix_ids`` pristine (prefix-only) so on_response verifies
+            # ``expected_ids = prefix_token_ids + delta_ids`` exactly; the
+            # forwarded input_ids get their own copy.
+            input_ids = prefix_ids + delta_ids
+        else:
+            input_ids = prefix_ids
+            input_ids.extend(delta_ids)
+
+        # Freeze this request's render and prefix facts; gated on_response reuses
+        # them to skip the second full-history render and prefix lookup (prefix
+        # drift is re-verified fail-closed by commit_turn). The compact prefix
+        # drops its packed bytes, which already live in the forwarded input_ids.
+        if request_state is not None:
+            request_state["prepared"] = _PreparedPrompt(
+                old_prompt=prompt_text,
+                messages=openai_messages,
+                tools=openai_tools,
+                prefix=replace(prefix, token_ids_bytes=b""),
+                delta_text=delta_text,
+                delta_ids=delta_ids,
+                prefix_ids=prefix_ids if use_mm_prepare else None,
+            )
+
+        # 3. Inject extension fields on the forwarded request. The body still
+        #    follows ``fmt``'s native schema. ``logprobs``/``top_logprobs`` are
+        #    dropped because we always force ``return_logprob=True`` to drive
+        #    the trace_store; their original values would just shadow ours.
         return self._build_worker_request(
-            req_body, fmt=fmt, routed_experts_prefix_len=prefix_len, input_ids=input_ids, messages=[]
+            req_body,
+            fmt=fmt,
+            routed_experts_prefix_len=prefix_len if all_have_experts else 0,
+            input_ids=input_ids,
+            messages=[],
         )
 
     @observe_phase("model/trace")
@@ -830,6 +889,7 @@ class SessionServer:
         forwarded_input_ids: list[int] | None = None,
         lease: RequestLease | None = None,
         is_multimodal: bool | None = None,
+        prepared: _PreparedPrompt | None = None,
     ) -> dict:
         """Trace the assistant turn into ``trace_store`` (always in OpenAI
         shape).
@@ -846,6 +906,9 @@ class SessionServer:
             routed_experts_start_len (int): Expanded routing rows skipped by the worker.
             lease (RequestLease | None): Admission lease of this request. Its identity is written to every
                 trace node; a non-``None`` lease makes routed-expert refs shared with sibling segments.
+            is_multimodal (bool | None): Whether the request carried multimodal content (from ``on_request``).
+            prepared (_PreparedPrompt | None): Prompt facts frozen by ``on_request``. With a lease they
+                remove the second render/prefix lookup and are re-verified by ``commit_turn``.
 
         Returns:
             dict: The (possibly trimmed) response — currently unused by the
@@ -863,41 +926,34 @@ class SessionServer:
             raise RuntimeError(f"Backend returned an unsuccessful generation terminal: {reason}")
         session_id = orig_req_body["session_id"]
 
+        # Step 1: extract this turn's response artifacts. Anthropic converts only
+        # the new single assistant message instead of re-converting the history.
         if fmt == FMT_ANTHROPIC:
             output_token_ids = worker_resp.get("output_ids")
             output_token_logprobs = worker_resp.get("output_token_logprobs")
             raw_routed_expert = worker_resp.get("routed_experts")
             assistant_anthropic_msg = _anthropic_response_to_assistant_message(worker_resp)
-            has_assistant = any(
-                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
-                for b in assistant_anthropic_msg["content"]
-            )
-            if has_assistant:
-                full_req = {**orig_req_body, "messages": [*orig_req_body.get("messages", []), assistant_anthropic_msg]}
-                openai_messages, tools = _anthropic_request_to_openai(
-                    full_req, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg, messages = openai_messages[-1], openai_messages[:-1]
-            else:
-                messages, tools = _anthropic_request_to_openai(
-                    orig_req_body, merge_inline_system=self._merge_anthropic_system
-                )
-                assistant_msg = {"role": "assistant", "content": ""}
+            single_req = {
+                "model": orig_req_body.get("model", ""),
+                "max_tokens": orig_req_body.get("max_tokens", 1),
+                "messages": [assistant_anthropic_msg],
+            }
+            converted, _ = _anthropic_request_to_openai(single_req, merge_inline_system=self._merge_anthropic_system)
+            # lmdeploy drops empty assistant content (e.g. empty text blocks); keep an
+            # empty assistant message so the transcript tail still contains this turn.
+            assistant_msg = converted[-1] if converted else {"role": "assistant", "content": ""}
         else:
             choice = worker_resp["choices"][0]
             output_token_ids = choice.get("output_ids")
             output_token_logprobs = choice.get("output_token_logprobs")
             raw_routed_expert = choice.get("routed_experts")
             assistant_msg = choice["message"]
-            messages = orig_req_body["messages"]
-            tools = orig_req_body.get("tools", None)
 
         stop_words = self._active_stop_words
         if isinstance(assistant_msg.get("content"), (str, list)):
             stripped_content, changed = _strip_stop_words(assistant_msg["content"], stop_words)
             if changed:
                 assistant_msg = {**assistant_msg, "content": stripped_content}
-        messages = self._trace_history(messages)
 
         if not isinstance(output_token_ids, list):
             raise RuntimeError(
@@ -905,9 +961,25 @@ class SessionServer:
             )
         output_logprobs = _extract_output_logprobs(output_token_logprobs, output_token_ids)
 
+        # Step 2: history (messages, tools, old_prompt) forks once here. Prepared
+        # prompt facts skip history conversion/render and the store lookup.
+        if prepared is not None:
+            messages, tools = prepared.messages, prepared.tools
+        else:
+            if fmt == FMT_ANTHROPIC:
+                messages, tools = _anthropic_request_to_openai(
+                    orig_req_body, merge_inline_system=self._merge_anthropic_system
+                )
+            else:
+                messages = orig_req_body["messages"]
+                tools = orig_req_body.get("tools", None)
+            messages = _strip_messages_stop_words(messages, stop_words)
+
         # Store the canonical (template-rendered) tool-result order on both paths so text and multimodal
         # transcripts share one message-key contract; the template sorts anyway, so rendering is unchanged.
-        images = [] if is_multimodal is False else collect_image_data(messages)
+        if self._reorders_parallel_tool_results:
+            messages = sort_tool_messages(messages)
+        images = [] if is_multimodal is False or prepared is not None else collect_image_data(messages)
         if images:
             image_token_id = self.multimodal_trace_image_token_id
             if lease is None or image_token_id is None:
@@ -1000,30 +1072,34 @@ class SessionServer:
             await self.store.insert.remote(session_id, key=prompt_key + f"{edge}r/", value=response)
             return worker_resp
 
+        mm_prefix: TextPrefix | None = None
+        prefix_token_ids: list[int] | None = None
+        full_messages = [*messages, assistant_msg]
         if "xt_continuation" in orig_req_body:
             if lease is None:
                 raise ValueError("Continuation requires a request lease")
-            matched_prefix, ids, prefix_routed, delta_ids = await self._continuation(orig_req_body, fmt)
+            matched_prefix, ids, all_have_experts, delta_ids = await self._continuation(orig_req_body, fmt)
             if forwarded_input_ids != ids + delta_ids:
                 raise ValueError("Continuation input changed before commit")
             # 父请求已提交。用独立边保存 F、A，避免模板补全标签或将收尾当作下一轮的公共前缀。
             delta_text = f"\x00{lease.request_id}:suffix/"
             old_prompt = matched_prefix + delta_text
             new_prompt = old_prompt + ("output/" if output_token_ids else "")
-            full_messages = [*messages, assistant_msg]
+            matched_len = len(matched_prefix)
             prefix_len = len(ids)
 
         else:
-            # Render OpenAI prompts for the prefix-cache key boundary.
-            old_prompt = self.tokenizer.apply_chat_template(
-                canonicalize_messages_for_chat_template(messages),
-                tools=tools,
-                add_generation_prompt=True,
-                tokenize=False,
-                **resolve_render_options(orig_req_body, fmt),
-            )
+            if prepared is not None:
+                old_prompt = prepared.old_prompt
+            else:
+                old_prompt = self.tokenizer.apply_chat_template(
+                    canonicalize_messages_for_chat_template(messages),
+                    tools=tools,
+                    add_generation_prompt=True,
+                    tokenize=False,
+                    **resolve_render_options(orig_req_body, fmt),
+                )
 
-            full_messages = [*messages, assistant_msg]
             if self.allow_assistant_continuation and lease and turn_finish == "length" and output_token_ids:
                 # 截断处没有闭合标签。独立的键避免后续渲染误命中一个已经闭合的 assistant。
                 new_prompt = old_prompt + f"\x00{lease.request_id}:truncated/"
@@ -1044,17 +1120,30 @@ class SessionServer:
                         "SessionServer response template does not preserve the generation prompt prefix."
                     )
 
-            # Re-derive the input delta the worker processed. on_request no longer
-            # persists it (that would leave a None-expert placeholder in the store),
-            # so recompute it from the current prefix and split the routed experts
-            # across (prefix, delta, response) using the same boundaries on_request
-            # used to build ``input_ids``.
-            check_mm = lease is not None and self.multimodal_trace_image_token_id is not None
-            prefix = await self.store.search_text.remote(session_id, old_prompt, "trace_mm" if check_mm else "trace")
-            delta_text = slice_delta_after_prefix(old_prompt, prefix.matched_chars, prefix.shared_stop_text)
-            delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
-            prefix_len = prefix.token_count
-            prefix_routed = prefix.routed
+            # 持有会话租约才能复用本轮准备结果，提交时 Store 再校验前缀边界。
+            if prepared is not None and lease is not None:
+                prefix = prepared.prefix
+                matched_len = prefix.matched_chars
+                prefix_len = prefix.token_count
+                all_have_experts = prefix.routed
+                delta_text = prepared.delta_text
+                delta_ids = prepared.delta_ids
+                if self.multimodal_trace_image_token_id is not None:
+                    mm_prefix = prefix
+                    prefix_token_ids = prepared.prefix_ids
+            else:
+                check_mm = lease is not None and self.multimodal_trace_image_token_id is not None
+                prefix = await self.store.search_text.remote(
+                    session_id, old_prompt, "trace_mm" if check_mm else "trace"
+                )
+                matched_len = prefix.matched_chars
+                prefix_len = prefix.token_count
+                all_have_experts = prefix.routed
+                delta_text = slice_delta_after_prefix(old_prompt, matched_len, prefix.shared_stop_text)
+                delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+                if check_mm:
+                    mm_prefix = prefix
+                    prefix_token_ids = unpack_token_ids(prefix.token_ids_bytes)
         delta_len = len(delta_ids)
 
         delta_expert: Any = None
@@ -1068,7 +1157,7 @@ class SessionServer:
         )
         if routes is not None:
             if routed_experts_start_len and (
-                routed_experts_start_len != routed_expert_row_count(prefix_len) or not prefix_routed
+                routed_experts_start_len != routed_expert_row_count(prefix_len) or not all_have_experts
             ):
                 raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
             route_base = 0 if routed_experts_start_len else prefix_len
@@ -1085,23 +1174,30 @@ class SessionServer:
             if routes is not None and routes.ndim == 3 and all(routes.shape[1:])
             else None
         )
-        multimodal_prefix_eligible = (
+        if (
             lease is not None
-            and "xt_continuation" not in orig_req_body
             and self.multimodal_trace_image_token_id is not None
             and (routes is None or text_expert_layout is not None)
-            and self._is_text_turn_multimodal_eligible(
+            and mm_prefix is not None
+            and prefix_token_ids is not None
+        ):
+            multimodal_prefix_eligible = self._is_text_turn_multimodal_eligible(
                 prompt_receipts=(worker_resp.get("prompt_token_ids"), forwarded_input_ids),
-                prefix=prefix,
+                prefix=mm_prefix,
+                prefix_token_ids=prefix_token_ids,
                 delta_ids=delta_ids,
                 output_token_ids=output_token_ids,
                 expert_layout=text_expert_layout,
                 messages=messages,
                 tools=tools,
             )
-        )
+        else:
+            multimodal_prefix_eligible = False
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
+        response_suffix = new_prompt[len(old_prompt) :]
+        empty_turn = bool(delta_ids) and not output_token_ids and new_prompt == old_prompt
+        delta_segment: TokenizedSegment | None = None
         if delta_ids:
             delta_segment = TokenizedSegment(
                 text=delta_text,
@@ -1113,7 +1209,6 @@ class SessionServer:
                 model_step=model_step,
                 routed_experts_shared=lease is not None,
             )
-            empty_turn = not output_token_ids and new_prompt == old_prompt
             if empty_turn:
                 # A zero-token response can end at the input's text boundary.
                 # Keep its terminal on this new delta rather than writing a
@@ -1122,14 +1217,10 @@ class SessionServer:
                 delta_segment.messages = full_messages if lease is not None else None
                 delta_segment.tools = tools if lease is not None else None
                 delta_segment.finish_reason = turn_finish if lease is not None else None
-            await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
-            if empty_turn:
-                return worker_resp
-        await self.store.insert.remote(
-            session_id,
-            key=new_prompt,
-            value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
+        response_segment: TokenizedSegment | None = None
+        if not empty_turn:
+            response_segment = TokenizedSegment(
+                text=response_suffix,
                 token_ids=output_token_ids,
                 logprobs=output_logprobs,
                 labels=output_token_ids,
@@ -1145,7 +1236,17 @@ class SessionServer:
                 tools=tools if lease is not None else None,
                 finish_reason=turn_finish if lease is not None else None,
                 shared_stop_text=self._shared_stop_text(output_token_ids, turn_finish, new_prompt),
-            ),
+            )
+        # Single atomic RPC; every text commit re-verifies prefix bounds and R3 completeness.
+        await self.store.commit_turn.remote(
+            session_id,
+            old_prompt,
+            delta_segment,
+            response_suffix,
+            response_segment,
+            expected_matched_len=matched_len,
+            expected_prefix_len=prefix_len,
+            require_complete_experts=bool(routed_experts_start_len),
         )
 
         return worker_resp
@@ -1155,6 +1256,7 @@ class SessionServer:
         *,
         prompt_receipts: tuple[Any, ...],
         prefix: TextPrefix,
+        prefix_token_ids: list[int],
         delta_ids: list[int],
         output_token_ids: list[int],
         expert_layout: tuple[int, int, str] | None,
@@ -1165,7 +1267,7 @@ class SessionServer:
         multimodal TITO prefix."""
         image_token_id = self.multimodal_trace_image_token_id
         receipts = [r for r in prompt_receipts if r is not None]
-        expected_ids = prefix.token_ids + delta_ids
+        expected_ids = prefix_token_ids + delta_ids
         if (
             not receipts
             or any(r != expected_ids for r in receipts)
@@ -1520,6 +1622,7 @@ class SessionServer:
         orig_req_body: Optional[dict] = None
         trace_enabled = False
         request_is_multimodal: bool | None = None
+        prepared: _PreparedPrompt | None = None
         orig_return_logprob = orig_return_token_ids = False
         orig_return_routed_experts = True
         if not is_generation_endpoint:
@@ -1587,6 +1690,7 @@ class SessionServer:
                         )
                         prepare_s = time.perf_counter() - prepare_start
                         request_is_multimodal = request_state.get("is_multimodal")
+                        prepared = request_state.get("prepared")
                         request_body = json.dumps(request_data).encode("utf-8")
                 except (json.JSONDecodeError, UnicodeDecodeError):
                     pass
@@ -1779,6 +1883,7 @@ class SessionServer:
                         forwarded_input_ids=request_data.get("input_ids"),
                         routed_experts_start_len=request_data.get("routed_experts_start_len") or 0,
                         is_multimodal=request_is_multimodal,
+                        prepared=prepared,
                     )
                     trace_s = time.perf_counter() - trace_start
                 except Exception as exc:
