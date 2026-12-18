@@ -18,6 +18,15 @@ _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
+def slice_delta_after_prefix(prompt_text: str, matched_prefix: str, shared_stop_text: str = "") -> str:
+    delta = prompt_text[len(matched_prefix) :]
+    if shared_stop_text and delta:
+        stripped = delta.lstrip("\n")
+        if stripped.startswith(shared_stop_text):
+            return stripped[len(shared_stop_text) :]
+    return delta
+
+
 def _free_ray_refs(obj: Any):
     """Recursively free ray.ObjectRef instances trapped inside an object.
 
@@ -231,6 +240,9 @@ class TokenizedSegment(BaseModel):
     finish_reason: Literal["stop", "length"] | None = None
     rendered_prefix_text: str | None = Field(default=None, repr=False)
     text_history_key: str | None = Field(default=None, repr=False)
+    # Trailing special stop token text only when turn finished with "stop" and
+    # the template key does not already end with it; "" otherwise.
+    shared_stop_text: str = ""
 
     @property
     def multimodal_prefix_eligible(self) -> bool:
@@ -251,6 +263,23 @@ class TokenizedSegment(BaseModel):
         if self.length is None:
             self.length = len(self.token_ids)
         assert len(self.token_ids) == len(self.labels) == len(self.logprobs)
+
+
+TextLookup = Literal["prepare", "trace", "trace_mm"]
+
+
+@dataclass
+class TextPrefix:
+    """只传当前路径所需的数据，避免 Ray 沿父子引用序列化整棵树。"""
+
+    matched_chars: int
+    segment_count: int
+    token_count: int
+    routed: bool
+    token_ids: list[int]
+    shared_stop_text: str = ""
+    text_mm_eligible: bool = True
+    expert_layout: tuple[int, int, str] | None = None
 
 
 @dataclass
@@ -361,6 +390,29 @@ class Trie:
 
         return "".join(key_path), matched_nodes
 
+    def search_text(self, text: str, mode: TextLookup) -> TextPrefix:
+        """Return a text match without exposing the trie's parent and child links."""
+        prefix, nodes = self.search(text)
+        # 已释放的节点仍可匹配文本，但不再贡献 token 和路由。
+        segments: list[TokenizedSegment] = [node.value for node in nodes if node.value is not None]
+        result = TextPrefix(
+            matched_chars=len(prefix),
+            segment_count=len(segments),
+            token_count=sum(len(seg.token_ids) for seg in segments),
+            routed=all(seg.expert_key is not None for seg in segments),
+            token_ids=[],
+            shared_stop_text=segments[-1].shared_stop_text if segments else "",
+        )
+        if mode != "trace":
+            for seg in segments:
+                result.token_ids.extend(seg.token_ids)
+        if mode == "trace_mm" and segments:
+            result.expert_layout = segments[0].expert_layout
+            result.text_mm_eligible = all(
+                seg.image_keys == [] and seg.expert_layout == result.expert_layout for seg in segments
+            )
+        return result
+
     def release(self, key: str | None = None):
         """Drop trace ownership; exported and sibling route references remain
         valid.
@@ -420,6 +472,7 @@ class TraceExportStats(TypedDict):
     dropped_generated_tokens: int
     rollback_dropped_tokens: int
     unpromoted_ancestor_tokens: int
+    truncated_masked_tokens: int
     rollback_dropped_request_ids: list[str]
     unpromoted_ancestor_request_ids: list[str]
 
@@ -441,6 +494,7 @@ class RolloutTraceStore:
         observed_request_ids: Sequence[str] | None = None,
         *,
         enable_last_assistant_rollback: bool = False,
+        mask_truncated_turns: bool = True,
         require_routed_experts: bool = False,
         return_stats: bool = False,
     ):
@@ -450,6 +504,10 @@ class RolloutTraceStore:
         training tokens are retained. An incomplete session returns the original Failure in either mode. If labels are
         malformed, stats is None and the trace stays with its existing consumer so normal validation and cleanup retain
         ownership.
+
+        By default, ``mask_truncated_turns=True`` masks labels on turns with ``finish_reason == "length"`` to ``-100``
+        while preserving terminal ``finish_reason`` and earlier normal turns; callers that rely on supervising
+        truncated leaves (such as ``OverlongRLOO``) may pass ``mask_truncated_turns=False``.
         """
         from mini_agent import Failure
 
@@ -521,6 +579,7 @@ class RolloutTraceStore:
         leaves = [rid for rid in ordered if rid not in parents and rid in retained]
         leaves.sort(key=lambda rid: depths[rid], reverse=True)
         claimed: set[int] = set()
+        truncated_masked_node_ids: set[int] = set()
         exported = []
         for rid in leaves:
             text, terminal = selected[rid]
@@ -537,6 +596,9 @@ class RolloutTraceStore:
                 size = len(node.value.token_ids)
                 if id(node) in claimed:
                     trace["labels"][offset : offset + size] = [-100] * size
+                elif mask_truncated_turns and node.value.finish_reason == "length":
+                    trace["labels"][offset : offset + size] = [-100] * size
+                    truncated_masked_node_ids.add(id(node))
                 offset += size
             # Claim actual shared nodes, not request IDs: another branch may
             # reuse only a request's prompt while keeping its response unique.
@@ -548,6 +610,7 @@ class RolloutTraceStore:
         # 按原始节点的标签确认生成量。零 token 回复可在全掩码的 prompt 上结束。
         uncovered = {rid: 0 for rid in ordered if id(selected[rid][1]) not in claimed}
         observed = 0
+        truncated_masked = 0
         for node_id, segment in observed_nodes.items():
             labels = segment.labels
             if labels is None or len(labels) != len(segment.token_ids):
@@ -559,6 +622,8 @@ class RolloutTraceStore:
                 owner = segment.request_id
                 assert owner is not None  # Validated while walking the observed paths.
                 uncovered[owner] = uncovered.get(owner, 0) + generated
+            elif generated and node_id in truncated_masked_node_ids:
+                truncated_masked += generated
 
         # 回滚撤回以消息选择回执为准。共享路径已经监督的标签不再计入丢失。
         rollback_ids = [rid for rid in ordered if rid not in retained]
@@ -566,13 +631,16 @@ class RolloutTraceStore:
         supervised = sum(len(trace["labels"]) - trace["labels"].count(-100) for trace in exported)
         rollback = sum(uncovered.get(rid, 0) for rid in rollback_ids)
         unpromoted = sum(uncovered[rid] for rid in ancestor_ids)
-        assert observed == supervised + rollback + unpromoted, "Observed response tokens must be fully accounted for"
+        assert observed == supervised + rollback + unpromoted + truncated_masked, (
+            "Observed response tokens must be fully accounted for"
+        )
         stats: TraceExportStats = {
             "observed_generated_tokens": observed,
             "supervised_tokens": supervised,
             "dropped_generated_tokens": observed - supervised,
             "rollback_dropped_tokens": rollback,
             "unpromoted_ancestor_tokens": unpromoted,
+            "truncated_masked_tokens": truncated_masked,
             "rollback_dropped_request_ids": rollback_ids,
             "unpromoted_ancestor_request_ids": ancestor_ids,
         }
@@ -710,11 +778,14 @@ class RolloutTraceStore:
         prompt_text: str,
         image_keys: list[str],
         text_history_key: str | None = None,
-    ) -> tuple[str, list[int], int]:
-        """Find the longest committed multimodal turn whose rendered chat-template text prefixes ``prompt_text``."""
+    ) -> tuple[str, list[int], int, str]:
+        """Find the longest committed multimodal turn whose rendered chat-template text prefixes ``prompt_text``.
+
+        Returns ``(rendered_prefix, expanded_ids, image_count, shared_stop_text)``.
+        """
         trie = self.sessions.get(session_id)
         if trie is None or not prompt_text:
-            return "", [], 0
+            return "", [], 0, ""
         matches: dict[int, tuple[str, list[TokenizedSegment], int] | None] = {}
         stack: list[tuple[TreeNode, list[TokenizedSegment], int]] = [
             (node, [], 0) for node in trie.root.children.values()
@@ -756,8 +827,12 @@ class RolloutTraceStore:
                 expanded_ids = []
                 for seg in path:
                     expanded_ids.extend(seg.token_ids)
-                return rendered, expanded_ids, image_count
-        return "", [], 0
+                return rendered, expanded_ids, image_count, path[-1].shared_stop_text
+        return "", [], 0, ""
+
+    def search_text(self, session_id: str, text: str, mode: TextLookup) -> TextPrefix:
+        """Search the longest text prefix and return a compact TextPrefix without TreeNode links."""
+        return self.get_or_create(session_id).search_text(text, mode)
 
     def commit_multimodal_turn(
         self, session_id: str, prefix: str, prompt: TokenizedSegment | None, response: TokenizedSegment
