@@ -1,4 +1,6 @@
+import hashlib
 import time
+from array import array
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, NotRequired, Optional, Sequence, Tuple, TypedDict
@@ -138,6 +140,17 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
     )
 
 
+class _TraceTokenMismatch(ValueError):
+    """A committed path no longer matches the sequence used for sampling."""
+
+
+def sampled_token_digest(input_ids: list[int], output_ids: list[int]) -> str:
+    """Fingerprint the forwarded text prefix and raw output without retaining another copy."""
+    digest = hashlib.sha256(array("q", input_ids))
+    digest.update(array("q", output_ids))
+    return digest.hexdigest()
+
+
 def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
     """Assemble an exportable trace dict from trie nodes in path order.
 
@@ -160,10 +173,18 @@ def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
     trace: dict[str, Any] = {"input_ids": [], "labels": [], "logprobs": []}
     expert_keys: List[Any] = []
     tool_call_counts: List[int | None] = []
+    # 每条路径按采样顺序累加摘要，已屏蔽的祖先也必须与当时转发的 token 一致。
+    digest = hashlib.sha256() if any(getattr(n.value, "sampled_digest", None) for n in nodes) else None
     for node in nodes:
         node_val = node.value
         if not isinstance(node_val, TokenizedSegment):
             raise TypeError(f"Unexpected trace node value type: {type(node_val)!r}")
+        if digest is not None:
+            digest.update(array("q", node_val.token_ids))
+            if node_val.sampled_digest is not None and digest.hexdigest() != node_val.sampled_digest:
+                raise _TraceTokenMismatch(
+                    f"Token path differs from sampling for session {session_id!r}, request {node_val.request_id!r}"
+                )
         assert node_val.labels is not None
         assert node_val.logprobs is not None
         trace["input_ids"].extend(node_val.token_ids)
@@ -265,6 +286,8 @@ class TokenizedSegment(BaseModel):
     # Shared refs survive this store's release through Ray reference counting; legacy refs are freed explicitly.
     routed_experts_shared: bool = False
     length: int | None = None
+    # Text terminals only. Legacy writes may not have a forwarded input receipt.
+    sampled_digest: str | None = Field(default=None, repr=False)
     # Only a committed response stores transcript metadata. Tokens, versions
     # and routing remain owned by the original Trie nodes on its parent path.
     messages: list[dict[str, Any]] | None = Field(default=None, repr=False)
@@ -607,7 +630,11 @@ class RolloutTraceStore:
         for rid in leaves:
             text, terminal = selected[rid]
             expected_ids = [request_id for request_id in ordered if request_id != rid] + [rid]
-            trace = self.export_training_trace(session_id, text, expected_request_ids=expected_ids)
+            try:
+                trace = self.export_training_trace(session_id, text, expected_request_ids=expected_ids)
+            except _TraceTokenMismatch as exc:
+                # 已有采样回执证明路径错位，整条会话都不能用于训练。
+                return Failure("TRACE_INCOMPLETE", "trace", str(exc))
             if require_routed_experts and trace["routed_experts"] is None:
                 return Failure("TRACE_INCOMPLETE", "trace", "trace is missing routed experts")
             path, node = [], terminal
