@@ -70,6 +70,32 @@ from xtuner.v1.utils.memory_watch import log_memory_event
 # TODO: Move DEVICE to `xtuner.utils.device`
 PG_READY_TIMEOUT = 30
 RL_TRAINER_RAY_GET_TIMEOUT = 3600
+# 已跨 rank 归约的更新指标只从 rank 0 写一次，跳过各 worker 的副本和 step_avg。
+GLOBAL_UPDATE_TAGS = {
+    "reduced_train_policy_dual_clip_frac": "train_policy/dual_clip_frac",
+    **{
+        f"dppo_{key}": f"train_policy/dppo_{key}"
+        for key in (
+            "valid_count",
+            "kept_count",
+            "masked_frac",
+            "masked_frac_pos",
+            "masked_frac_neg",
+            "kept_frac",
+            "div_mean",
+            "div_max",
+            "nonfinite_count",
+        )
+    },
+}
+
+
+def global_update_tag(key: str) -> str | None:
+    if key.startswith("staleness/") and key.endswith(("/dppo_masked_frac", "/dppo_div_mean")):
+        return key
+    return GLOBAL_UPDATE_TAGS.get(key)
+
+
 DEVICE = get_device()
 DEVICE_MODULE = get_torch_device_module()
 
@@ -348,6 +374,7 @@ class BaseRLTrainerConfig(BaseModel):
     advantage_estimator_config: BaseAdvantageConfig = Field(default_factory=GRPOAdvantageConfig)
     distillation_config: DistillationConfig | None = None
     sync_weights_interval: int = 1
+    enable_staleness_metrics: bool = False
 
     enable_evaluate: bool = True
     enable_initial_evaluate: bool = False
@@ -367,7 +394,7 @@ class BaseRLTrainerConfig(BaseModel):
     debug_rollout_dir: Path | str | None = None
     debug_train: bool = False
     skip_checkpoint_validation: bool = False
-    exp_tracker: Literal["tensorboard", "jsonl"] = "tensorboard"
+    exp_tracker: Literal["tensorboard", "jsonl", "jsonl+tensorboard"] = "tensorboard"
     trace_config: TraceConfig = Field(default_factory=TraceConfig)
 
     @model_validator(mode="after")
@@ -457,7 +484,7 @@ class RLColocateTrainerConfig(BaseRLTrainerConfig):
             False.
         skip_checkpoint_validation (bool): Whether to skip checkpoint
             validation. Defaults to False.
-        exp_tracker (Literal["tensorboard", "jsonl"]): Experiment tracker type.
+        exp_tracker (Literal["tensorboard", "jsonl", "jsonl+tensorboard"]): Experiment tracker type.
             Defaults to "tensorboard".
         resources (AcceleratorResourcesConfig): Shared accelerator resources
             used by both training and rollout workers.
@@ -555,7 +582,7 @@ class RLDisaggregatedTrainerConfig(BaseRLTrainerConfig):
             False.
         skip_checkpoint_validation (bool): Whether to skip checkpoint
             validation. Defaults to False.
-        exp_tracker (Literal["tensorboard", "jsonl"]): Experiment tracker type.
+        exp_tracker (Literal["tensorboard", "jsonl", "jsonl+tensorboard"]): Experiment tracker type.
             Defaults to "tensorboard".
         train_resources (AcceleratorResourcesConfig): Accelerator resources for
             training workers.
@@ -744,6 +771,21 @@ class BaseRLTrainer:
         cfg.train_worker_cfg.log_dir = log_dir
         cfg.train_worker_cfg.train_teacher_manager_config = self._distillation.train_teacher_manager_config
         cfg.train_worker_cfg.distillation_config = self._distillation_config
+        cfg.train_worker_cfg.staleness_bins = None
+        if cfg.enable_staleness_metrics:
+            from xtuner.v1.rl.trainer.staleness import bucket_counts
+
+            tasks = cfg.agent_loop_manager_cfg.tasks
+            strategies = [t.produce_strategy_config for t in (tasks if isinstance(tasks, list) else [tasks])]
+            if not strategies or not all(isinstance(t, AsyncProduceStrategyConfig) for t in strategies):
+                raise ValueError("Staleness metrics require async rollout tasks")
+            # 多任务共用一组分桶，不能用首个任务的过期阈值解释不同策略的数据。
+            counts = {bucket_counts(strategy, cfg.sync_weights_interval) for strategy in strategies}
+            if len(counts) != 1:
+                raise ValueError("Staleness metrics require identical sequence and token age bins across tasks")
+            bins = counts.pop()
+            cfg.train_worker_cfg.staleness_bins = bins
+            self.logger.info(f"Staleness metrics: sequence 0..{bins[0] - 1}, token 0..{bins[1] - 1}")
         self._train_worker_cfg = cfg.train_worker_cfg
 
     def _init_rollout_config(self, cfg: BaseRLTrainerConfig, log_dir: Path) -> None:
@@ -1305,12 +1347,13 @@ class BaseRLTrainer:
                 "training_tokens",
                 "benchmark_end_time_s",
             }
-            # Keys already carrying a "time/" prefix (phase timers from the
-            # controller) keep their own group; the rest go under response/.
+            # Controller timers and batch-level policy metrics already carry their own prefixes.
             response_data_info = {
                 k: v for k, v in data_info.items() if k not in benchmark_data_info_keys and not k.startswith("time/")
             }
-            all_scalars.update({f"response/{k}": v for k, v in response_data_info.items()})
+            all_scalars.update(
+                {k if k.startswith("train_policy/") else f"response/{k}": v for k, v in response_data_info.items()}
+            )
             all_scalars.update({k: v for k, v in data_info.items() if k.startswith("time/")})
             throughput_benchmark = self._compute_benchmark_metrics(
                 data_info,
@@ -1329,6 +1372,7 @@ class BaseRLTrainer:
             trajectory_str += "\n".join([f"- {k:<25}: {v:.4f}" for k, v in response_data_info.items()])
             worker_log_items = train_info["workers_log_item"]
             rank0_log_item = worker_log_items[0]
+            all_scalars.update(rank0_log_item.get("staleness_metrics", {}))
             rank0_rollout_is_metrics = rank0_log_item.get("rollout_is_metrics", {})
             rank0_mismatch_metrics = rank0_log_item.get("mismatch_metrics", {})
             rank0_rollout_entropy = rank0_log_item.get("rollout_entropy", 0.0)
@@ -1344,6 +1388,8 @@ class BaseRLTrainer:
                 mini_batch_metrics: dict[str, List[float]] = {}
                 for mini_batch_log in log_item["train_metrics"]:
                     for k, v in mini_batch_log.items():
+                        if global_update_tag(k):
+                            continue
                         mini_batch_metrics.setdefault(k, []).append(cast(float, v))
 
                 for key, value in mini_batch_metrics.items():
@@ -1356,6 +1402,21 @@ class BaseRLTrainer:
 
             all_scalars.update(self._distillation.metric_scalars(rank0_log_item["train_metrics"]))
 
+            # rollout IS 已排除的 token 不再进入策略掩码的分母，不能直接相加两种比例。
+            updates = rank0_log_item["train_metrics"]
+            supervised = all_scalars.get("rollout_is/supervised_tokens", 0)
+            if supervised and len(updates) == 1:
+                accepted = all_scalars["rollout_is/accepted_tokens"]
+                update = updates[0]
+                if "dppo_kept_count" in update:
+                    kept = update["dppo_kept_count"]
+                elif "reduced_train_policy_dual_clip_frac" in update:
+                    kept = round(accepted * (1 - update["reduced_train_policy_dual_clip_frac"]))
+                else:
+                    kept = None
+                if kept is not None:
+                    all_scalars["train_policy/kept_tokens"] = kept
+                    all_scalars["train_policy/final_mask_fraction"] = 1 - kept / supervised
             self._log_mini_batch_metrics(train_info["workers_log_item"])
 
         if eval_info:
@@ -1550,12 +1611,14 @@ class BaseRLTrainer:
                     break
                 current_global_step = train_start_step + step_idx
 
-                metrics: dict[str, Any] = dict(mini_batch_log)
-
-                self._exp_tracker.add_scalars(
-                    tag_scalar_dict={f"train_metrics/worker_{worker_idx}/{k}": float(v) for k, v in metrics.items()},
-                    global_step=current_global_step,
-                )
+                metrics = {}
+                for key, value in mini_batch_log.items():
+                    if tag := global_update_tag(key):
+                        if worker_idx == 0:
+                            metrics[tag] = float(value)
+                    else:
+                        metrics[f"train_metrics/worker_{worker_idx}/{key}"] = float(value)
+                self._exp_tracker.add_scalars(tag_scalar_dict=metrics, global_step=current_global_step)
         self._global_train_step += len(workers_log_item[0]["train_metrics"])
 
 

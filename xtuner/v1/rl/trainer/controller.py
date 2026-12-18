@@ -45,6 +45,41 @@ class _PreparedBatch(TypedDict):
     distillation_reward_observations: list[tuple[RolloutState, float]]
 
 
+def _retention_metrics(prepared: _PreparedBatch, plan: PackPlan, logs: list[WorkerLogItem]) -> dict[str, float]:
+    """Combine SP shards once per DP replica, then merge branches of the same session."""
+    replicas = len(logs) // len(plan.ranks)
+    items = prepared["rollout_items"]
+    kept = [0] * len(items)
+    for dp, rank in enumerate(plan.ranks):
+        # TP ranks can report the same SP slice. Local sample IDs are specific to a DP rank.
+        shards = dict(log["retained_tokens"] for log in logs[dp * replicas : (dp + 1) * replicas])
+        for index, counts in zip(rank.global_indices, zip(*shards.values(), strict=True), strict=True):
+            kept[index] = sum(counts)
+
+    index = sessions = active = groups = mixed = 0
+    for group in prepared["reward_groups"]:
+        rewards = group["rewards"]
+        surviving = set()
+        for cluster in group["cluster_indices"]:
+            if cluster is not None and kept[index]:
+                surviving.add(cluster)
+            index += 1
+        sessions += len(rewards)
+        active += len(surviving)
+        groups += int(bool(surviving))
+        mixed += int(len({rewards[i] for i in surviving}) > 1)
+
+    if not sessions:
+        return {}
+    result = {
+        "train_policy/session_retained_ratio": active / sessions,
+        "train_policy/session_fully_masked_ratio": (sessions - active) / sessions,
+        "train_policy/group_retained_ratio": groups / len(prepared["reward_groups"]),
+        "train_policy/group_reward_variation_retained_ratio": mixed / len(prepared["reward_groups"]),
+    }
+    return result
+
+
 def _stat_tensor(values: list[float]) -> torch.Tensor:
     return torch.tensor(values).float() if values else torch.tensor([0.0]).float()
 
@@ -302,6 +337,10 @@ class TrainingController:
             info_dict["tool_calls/min"] = float(tool_calls_t.min().item())
             info_dict["tool_calls/max"] = float(tool_calls_t.max().item())
         info_dict.update(pack_plan.metrics)
+        if log_infos and "retained_tokens" in log_infos[0]:
+            info_dict.update(_retention_metrics(prepared, pack_plan, log_infos))
+            for log in log_infos:
+                del log["retained_tokens"]
         # WorkerLogItem is a TypedDict; dynamic-key reads below need a plain dict view.
         worker_logs = cast(list[dict[str, Any]], log_infos)
         for key, target_key in (

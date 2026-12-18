@@ -1,4 +1,4 @@
-from typing import Any, Literal, Protocol
+from typing import Any, Callable, Literal, Protocol
 
 import torch
 import torch.distributed as dist
@@ -263,7 +263,7 @@ class BaseRLLossContext(CELossContext):
                 setattr(kwargs, field, value.to(device))
 
     def compute_rollout_is(
-        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor
+        self, sp_mesh: DeviceMesh, num_tokens: torch.Tensor, *, observe: Callable | None = None
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         shifted_labels = self.loss_kwargs.shifted_labels
         rollout_logprobs = self.loss_kwargs.rollout_logprobs
@@ -281,14 +281,19 @@ class BaseRLLossContext(CELossContext):
             mask = sp_gather(mask, sp_mesh, dim=1)
             mask = mask[:, : rollout_logprobs.size(1)]  # type: ignore
 
+        # 多阶段过滤可直接上报每个阶段的掩码，其他实现保持原有四参数回调。
+        staged = getattr(self.loss_cfg.rollout_is, "supports_mask_observer", False)
         rollout_is_weights, rollout_is_mask, mismatch_metrics, rollout_is_metrics = (
             self.loss_cfg.rollout_is.compute_rollout_importance_weights_and_metrics(
                 old_log_prob=old_logprobs,
                 rollout_log_prob=rollout_logprobs,
                 num_tokens=num_tokens,
                 response_mask=mask,
+                **({"observe": observe} if staged else {}),
             )
         )
+        if observe is not None and not staged:
+            observe(old_logprobs, rollout_logprobs, mask, rollout_is_mask)
         if sp_mesh and sp_mesh.size() > 1:
             rollout_is_mask = sp_split(rollout_is_mask, sp_mesh, 1, 0)
             assert rollout_is_mask.size(1) == shifted_labels.size(1), (
@@ -304,6 +309,10 @@ class BaseRLLossContext(CELossContext):
         # Out-of-place update: the full source labels handed to build() are never mutated.
         self.loss_kwargs.shifted_labels = shifted_labels.masked_fill(~rollout_is_mask.bool(), self.loss_cfg.ignore_idx)
 
+        if staged:
+            # 被拒绝位置的 NaN 即使乘零仍会污染 CISPO 的 ratio 和梯度。
+            assert self.loss_kwargs.old_logprobs is not None
+            self.loss_kwargs.old_logprobs = self.loss_kwargs.old_logprobs.nan_to_num(nan=0, posinf=0, neginf=0)
         self.loss_kwargs.is_weights = rollout_is_weights
         return mismatch_metrics, rollout_is_metrics
 
@@ -324,6 +333,8 @@ def finalize_train_policy_metrics(extra_info_dict: dict[str, Any], device: str |
     ]
     if has_clip_count:
         sum_keys.extend(["reduced_train_policy_clip_low_count", "reduced_train_policy_clip_high_count"])
+    if "reduced_train_policy_dual_clip_count" in extra_info_dict:
+        sum_keys.append("reduced_train_policy_dual_clip_count")
     max_keys = ("reduced_train_policy_ratio_max",)
     min_keys = ("reduced_train_policy_ratio_min",)
 
@@ -351,6 +362,8 @@ def finalize_train_policy_metrics(extra_info_dict: dict[str, Any], device: str |
                 "reduced_train_policy_clip_frac_high": "reduced_train_policy_clip_high_count",
             }
         )
+    if "reduced_train_policy_dual_clip_count" in train_policy_values:
+        output_keys["reduced_train_policy_dual_clip_frac"] = "reduced_train_policy_dual_clip_count"
     for output_key, sum_key in output_keys.items():
         extra_info_dict[output_key] = train_policy_values[sum_key] / valid_count if valid_count > 0 else 0.0
 

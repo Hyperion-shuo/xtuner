@@ -8,6 +8,7 @@ import os
 import time
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator, cast
 
@@ -32,6 +33,7 @@ from xtuner.v1.utils import get_device, get_device_memory_stats, get_torch_devic
 from ..rollout_is import merge_rollout_is_metrics
 from .role_worker import RoleContext, RoleWorker
 from .schedule import build_lr_scheduler
+from .staleness import StalenessMetrics
 from .train_batch import FullPack, TrainBatch, iter_cpu_packs, resolve_pack_refs
 
 
@@ -279,6 +281,17 @@ class ActorWorker(RoleWorker):
         grad_tokens: torch.Tensor | None = None
         all_rollout_is_metrics: list[dict[str, float]] = []
         all_mismatch_metrics: list[dict[str, float]] = []
+        bins = self.config.staleness_bins
+        metrics = (
+            StalenessMetrics(
+                bins,
+                batch.attrs["rollout_idx"],
+                self.device,
+                kpop=not getattr(self.loss_cfg, "uses_loss_staleness", False),
+            )
+            if bins
+            else None
+        )
         snapshots: dict[tuple[int, ...], ActorSnapshot] = {}
         pack_indices = [pack for step in batch.plan.steps for pack in step]
         pack_time_begin = time.perf_counter()
@@ -303,7 +316,12 @@ class ActorWorker(RoleWorker):
                 rollout_entropy_sum = (
                     rollout_entropy if rollout_entropy_sum is None else rollout_entropy_sum + rollout_entropy
                 )
-                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(self.sp_mesh, seq_ctx.seq_lens_q)
+                observe = None
+                if metrics is not None and batch.versions is not None:
+                    observe = partial(metrics.observe, batch.pack_versions(full_pack))
+                mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(
+                    self.sp_mesh, seq_ctx.seq_lens_q, observe=observe
+                )
                 all_rollout_is_metrics.append(rollout_is_metrics)
                 all_mismatch_metrics.append(mismatch_metrics)
 
@@ -326,6 +344,8 @@ class ActorWorker(RoleWorker):
             worker_log_item["rollout_entropy"] = avg_rollout_entropy.item()
             logger_msg += f", avg rollout entropy: {avg_rollout_entropy:.4f}"
 
+        if metrics is not None:
+            worker_log_item["staleness_metrics"] = metrics.scalars()
         if all_mismatch_metrics:
             mismatch_metrics = merge_rollout_is_metrics(all_mismatch_metrics, self.device)
             if mismatch_metrics:
@@ -458,12 +478,17 @@ class ActorWorker(RoleWorker):
     ) -> WorkerLogItem:
         """Run every policy update, then the SFT tail at its configured
         cadence."""
+        track_retention = getattr(self.loss_cfg, "track_session_retention", False)
+        if track_retention:
+            self.loss_cfg.start_retention(len(batch.plan.global_indices), self.device)
         for step_indices in batch.plan.steps:
             packs = iter_cpu_packs(batch, step_indices, self._resolve_refs)
-            items = self._build_step_input(packs, snapshots_by_pack)
+            items = self._build_step_input(packs, snapshots_by_pack, batch)
             worker_log_item["train_metrics"].append(self._train_update(items))
             del items
 
+        if track_retention:
+            worker_log_item["retained_tokens"] = (self.sp_mesh.get_local_rank(), self.loss_cfg.finish_retention())
         self._rollout_step += 1
         if self._sft_dataloader is not None and self._rollout_step % self._rollout_steps_per_sft == 0:
             train_step_info = self._fit_sft()
@@ -478,6 +503,7 @@ class ActorWorker(RoleWorker):
         self,
         full_packs: Iterator[FullPack],
         snapshots_by_pack: dict[tuple[int, ...], ActorSnapshot],
+        batch: TrainBatch,
     ) -> list[ModelItem]:
         """Consume CPU packs lazily and calibrate one optimizer step's device
         inputs."""
@@ -497,6 +523,15 @@ class ActorWorker(RoleWorker):
                 for cfg in self.mtp_cfgs
             ]
             main_ctx.bind_actor_snapshot(snapshots_by_pack[pack.indices])
+            if getattr(self.loss_cfg, "track_session_retention", False):
+                main_ctx.bind_retention(pack.indices, pack.lengths, len(batch.plan.global_indices), self.sp_mesh)
+            if self.config.staleness_bins and getattr(self.loss_cfg, "uses_loss_staleness", False):
+                main_ctx.bind_sequence_ages(
+                    [batch.loss_ages[i] for i in pack.indices],
+                    pack.lengths,
+                    self.config.staleness_bins[0],
+                    self.sp_mesh,
+                )
             loss_ctx: dict[str, Any] = {"lm": main_ctx}
             if self.mtp_cfgs:
                 loss_ctx["mtp"] = mtp_ctxs
