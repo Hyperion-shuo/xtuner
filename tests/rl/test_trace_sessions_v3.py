@@ -1,6 +1,8 @@
 """Public Trie writes and observed exports preserve real sampling provenance.
 
 - TestAssistantContinuation
+  - test_continuation_after_shared_stop 验证去重后续写仍保留完整的父路径。
+  - test_sampled_path_mismatch 验证缺失和等长错位都不能进入训练。
   - test_continuation 验证已提交的父请求、真实输入、掩码和跨版本轨迹。
 """
 
@@ -567,6 +569,91 @@ class TestAssistantContinuation:
         assert np.concatenate(ray.get(trace["routed_experts"])).flatten().tolist() == [0] * 4 + [1] * 4 + [2] * (
             2 + len(output)
         )
+
+    @pytest.mark.parametrize("feedback,wrong_prefix", [("result", False), ("", False), ("result", True)])
+    def test_continuation_after_shared_stop(self, store, feedback, wrong_prefix):
+        # 行为：共享停止符只采样一次，续写仍能定位完整父路径并屏蔽强制提示。
+        import asyncio
+
+        from xtuner.v1.rl.rollout.request_gate import RequestLease
+        from xtuner.v1.rl.rollout.session_server import FMT_OPENAI, SessionServer
+
+        class Tokenizer:
+            def encode(self, text, add_special_tokens=False):
+                return {"result": [4], "close": [7]}[text]
+
+            def apply_chat_template(self, messages, **kwargs):
+                return "PA<|observation|>" + feedback
+
+        # Existing tool call ended on the same special token that starts the next delta.
+        tool = segment("A", [2, 3], "tool", 0, assistant=True)
+        tool.shared_stop_text = "<|observation|>"
+        history = [{"role": "user", "content": "prove"}, {"role": "assistant", "content": "call"}]
+        write_turn(store, "s", "", [segment("P", [1], "tool", 0), tool], history)
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = Tokenizer()
+        server.store = store
+        server.enable_return_routed_experts = False
+        server.allow_assistant_continuation = True
+        server.supports_routed_experts_start_len = False
+        body = dict(session_id="s", messages=[*history, {"role": "tool", "content": "result"}])
+
+        async def commit(req, rid, finish, message, output):
+            ids = (await server.on_request(req, FMT_OPENAI))["input_ids"]
+            choice = dict(
+                message=message,
+                finish_reason=finish,
+                output_ids=output,
+                output_token_logprobs=[[-0.5, t] for t in output],
+            )
+            await server.on_response(
+                {"choices": [choice]},
+                FMT_OPENAI,
+                req,
+                # Simulate a same-length prefix changing between prepare and commit.
+                forwarded_input_ids=[99, *ids[1:]] if wrong_prefix and rid == "cut" else ids,
+                lease=RequestLease(rid, "s", 0, 0),
+            )
+            return ids
+
+        async def scenario():
+            cut = dict(role="assistant", content="", reasoning_content="thinking")
+            assert await commit(body, "cut", "length", cut, [5, 6]) == prefix
+            follow = dict(**body, xt_continuation=dict(parent_id="cut", suffix="close"))
+            reply = dict(role="assistant", content="answer")
+            return await commit(follow, "reply", "stop", reply, [8])
+
+        prefix = [1, 2, 3, 4] if feedback else [1, 2, 3]
+        actual = asyncio.run(scenario())
+        assert actual == prefix + [5, 6, 7]
+        result = ray.get(store.export_session.remote("s", ["tool", "cut", "reply"]))
+        if wrong_prefix:
+            assert isinstance(result, Failure)
+            assert result.code == "TRACE_INCOMPLETE" and "cut" in result.detail
+            return
+        (trace,) = result
+        assert trace["input_ids"] == actual + [8]
+        assert trace["labels"] == [-100, 2, 3] + ([-100] if feedback else []) + [5, 6, -100, 8]
+
+    def test_sampled_path_mismatch(self, store):
+        # 行为：即使祖先轮已屏蔽且叶子摘要正确，也要拒绝缺失或等长错位的前缀。
+        from xtuner.v1.rl.rollout.trace_store import sampled_token_digest
+
+        for sid, wrong in (("short", [1]), ("same_length", [1, 9, 3])):
+            prompt = segment("P", wrong, "cut", 0)
+            output = segment("A", [4], "cut", 0, assistant=True)
+            output.sampled_digest = sampled_token_digest([1, 2, 3], [4])
+            history = [{"role": "user", "content": "task"}, {"role": "assistant", "content": "a"}]
+            write_turn(store, sid, "", [prompt, output], history)
+            # A matching leaf must not conceal the bad intermediate request.
+            tail = segment("B", [5], "reply", 0, assistant=True)
+            tail.sampled_digest = sampled_token_digest([*wrong, 4], [5])
+            write_turn(store, sid, "PA", [tail], history + [{"role": "assistant", "content": "b"}])
+            result = ray.get(store.export_session.remote(sid, ["cut", "reply"], masked_request_ids=["cut"]))
+            assert isinstance(result, Failure)
+            assert result.code == "TRACE_INCOMPLETE" and "cut" in result.detail
+            with pytest.raises(ValueError, match="cut"):
+                ray.get(store.export_partial_training_trace.remote(sid))
 
 
 class TestMaskTruncatedTurns:

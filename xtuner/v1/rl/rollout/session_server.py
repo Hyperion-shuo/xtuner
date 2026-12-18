@@ -58,6 +58,7 @@ from .trace_store import (
     TokenizedSegment,
     _matches_multimodal_prefix_contract,
     get_store,
+    sampled_token_digest,
     slice_delta_after_prefix,
 )
 from .utils import routed_expert_row_count
@@ -1051,8 +1052,10 @@ class SessionServer:
             # used to build ``input_ids``.
             check_mm = lease is not None and self.multimodal_trace_image_token_id is not None
             prefix = await self.store.search_text.remote(session_id, old_prompt, "trace_mm" if check_mm else "trace")
-            delta_text = slice_delta_after_prefix(old_prompt, prefix.matched_chars, prefix.shared_stop_text)
-            delta_ids = self.tokenizer.encode(delta_text, add_special_tokens=False) if delta_text else []
+            # 共享停止符已经由上一轮采样，只在编码时跳过。续写拼接节点文本时仍需完整的键。
+            delta_text = old_prompt[prefix.matched_chars :]
+            token_text = slice_delta_after_prefix(delta_text, 0, prefix.shared_stop_text)
+            delta_ids = self.tokenizer.encode(token_text, add_special_tokens=False) if token_text else []
             prefix_len = prefix.token_count
             prefix_routed = prefix.routed
         delta_len = len(delta_ids)
@@ -1102,6 +1105,11 @@ class SessionServer:
         )
         request_id = lease.request_id if lease is not None else None
         model_step = lease.model_step if lease is not None else None
+        sampled_digest = (
+            sampled_token_digest(forwarded_input_ids, output_token_ids)
+            if lease is not None and forwarded_input_ids is not None
+            else None
+        )
         if delta_ids:
             delta_segment = TokenizedSegment(
                 text=delta_text,
@@ -1122,6 +1130,7 @@ class SessionServer:
                 delta_segment.messages = full_messages if lease is not None else None
                 delta_segment.tools = tools if lease is not None else None
                 delta_segment.finish_reason = turn_finish if lease is not None else None
+                delta_segment.sampled_digest = sampled_digest
             await self.store.insert.remote(session_id, key=old_prompt, value=delta_segment)
             if empty_turn:
                 return worker_resp
@@ -1129,7 +1138,9 @@ class SessionServer:
             session_id,
             key=new_prompt,
             value=TokenizedSegment(
-                text=new_prompt[len(old_prompt) :],
+                # 整段增量只有共享停止符时没有新增提示节点，由回答节点保留这段文本。
+                text=new_prompt[len(old_prompt) :] if delta_ids else delta_text + new_prompt[len(old_prompt) :],
+                sampled_digest=sampled_digest,
                 token_ids=output_token_ids,
                 logprobs=output_logprobs,
                 labels=output_token_ids,
