@@ -272,7 +272,7 @@ def _post_proxy_admin(url: str, payload: dict, headers: dict, *, read_timeout: f
 
 
 def register_to_routedapiproxy(admin_url: str, model_name: str, api_server_url: str) -> dict:
-    url = f"{admin_url.rstrip('/')}/v1/models/new"
+    url = f"{admin_url.rstrip('/')}/llm-proxy/models/new"
     payload = {
         "model_name": model_name,
         "api_key": "sk-admin",
@@ -288,7 +288,7 @@ def register_to_routedapiproxy(admin_url: str, model_name: str, api_server_url: 
 
 
 def delete_from_routedapiproxy(admin_url: str, model_name: str, api_server_url: str | None = None) -> None:
-    url = f"{admin_url.rstrip('/')}/v1/models/delete"
+    url = f"{admin_url.rstrip('/')}/llm-proxy/models/delete"
     payload = {
         "model_name": model_name,
     }
