@@ -35,6 +35,10 @@ class SessionRetiredError(RuntimeError):
     """A late or queued request belongs to an already retired Attempt."""
 
 
+class SessionBudgetExhausted(RuntimeError):
+    """The previous reply consumed the session's last generation token."""
+
+
 @dataclass(frozen=True)
 class SettlementReceipt:
     """Evidence of local completion and the observed backend outcome.
@@ -60,6 +64,7 @@ class RequestLease:
         epoch (int): Admission epoch the request was admitted under.
         model_step (int): Rollout model version serving this request.
         settlement (SettlementReceipt | None): Terminal evidence, set after the response is fully handled.
+        remaining_tokens (int | None): Session budget, updated with the actual output before settlement.
     """
 
     request_id: str
@@ -67,6 +72,7 @@ class RequestLease:
     epoch: int
     model_step: int
     settlement: SettlementReceipt | None = None
+    remaining_tokens: int | None = None
 
 
 class RequestGate:
@@ -75,9 +81,12 @@ class RequestGate:
     Args:
         wait_timeout (float): Maximum time an admitted request may wait for the gate to reopen.
         initially_open (bool): Whether the gate accepts requests before the first publication.
+        session_max_generated_tokens (int | None): Total generated tokens allowed per session across publications.
     """
 
-    def __init__(self, *, wait_timeout: float, initially_open: bool = True):
+    def __init__(
+        self, *, wait_timeout: float, initially_open: bool = True, session_max_generated_tokens: int | None = None
+    ):
         if wait_timeout <= 0:
             raise ValueError("wait_timeout must be positive")
         self.wait_timeout = wait_timeout
@@ -90,6 +99,8 @@ class RequestGate:
         self._failures: dict[str, str] = {}
         self._pending_backend: dict[str, str] = {}  # Session ID -> original request ID.
         self._retired_sessions: set[str] = set()
+        self._session_limit = session_max_generated_tokens
+        self._remaining_tokens: dict[str, int] = {}
 
     def snapshot(self) -> dict[str, Any]:
         return dict(
@@ -111,6 +122,7 @@ class RequestGate:
                         or bool(self._failures)
                         or session_id in self._pending_backend
                         or session_id in self._retired_sessions
+                        or self._remaining_tokens.get(session_id) == 0
                     ),
                     timeout=self.wait_timeout,
                 )
@@ -124,7 +136,13 @@ class RequestGate:
                 raise PendingBackendError(f"Session {session_id} has a request awaiting backend offload")
             if any(lease.session_id == session_id for lease in self._active.values()):
                 raise RuntimeError("Concurrent generation in the same session is unsupported")
-            lease = RequestLease("chatcmpl-" + uuid4().hex, session_id, self._epoch, self._model_step)
+            remaining = self._remaining_tokens.get(session_id, self._session_limit)
+            if remaining == 0:
+                # 上一轮已用完预算，本次不申请租约，也无需等换权结束。
+                raise SessionBudgetExhausted(session_id)
+            lease = RequestLease(
+                "chatcmpl-" + uuid4().hex, session_id, self._epoch, self._model_step, remaining_tokens=remaining
+            )
             self._active[lease.request_id] = lease
         try:
             yield lease
@@ -139,6 +157,8 @@ class RequestGate:
                     if not receipt.backend_ended:
                         # 已知转发超时结束了本地 I/O，原请求由普通 offload 确认。
                         self._pending_backend[lease.session_id] = lease.request_id
+                    if lease.remaining_tokens is not None and session_id not in self._retired_sessions:
+                        self._remaining_tokens[session_id] = lease.remaining_tokens
                     self._active.pop(lease.request_id)
                 self._condition.notify_all()
 
@@ -164,6 +184,7 @@ class RequestGate:
             async with asyncio.timeout(timeout) as scope:
                 async with self._condition:
                     self._retired_sessions.add(session_id)
+                    self._remaining_tokens.pop(session_id, None)
                     self._condition.notify_all()
                     await self._condition.wait_for(
                         lambda: session_id in self._pending_backend

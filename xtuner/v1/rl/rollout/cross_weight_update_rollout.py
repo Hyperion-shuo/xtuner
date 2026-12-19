@@ -25,6 +25,8 @@ class CrossWeightUpdateRolloutConfig:
         drain_timeout (float): Maximum time to wait for already admitted requests to settle.
         observe_tool_turns (bool): Journal tool-use flags and complete exchange fingerprints.
         text_tool_result_prefixes: Recognize text tool replies delivered as user messages.
+        session_max_generated_tokens: Total output token budget per session across turns and model versions.
+            Requires sticky session routing. None leaves generation uncapped across turns.
     """
 
     wait_timeout: float = 7200
@@ -32,6 +34,7 @@ class CrossWeightUpdateRolloutConfig:
     drain_timeout: float = 3900
     observe_tool_turns: bool = False
     text_tool_result_prefixes: tuple[str, ...] = ()
+    session_max_generated_tokens: int | None = None
 
     # TODO(timeout-reconciliation): wait_timeout bounds only per-request admission (a timeout fails that Agent
     # request, not training). freeze_timeout currently bounds both individual pause stages and the shared
@@ -40,6 +43,9 @@ class CrossWeightUpdateRolloutConfig:
     # wait timeout. (PR #2297 review.)
 
     def __post_init__(self) -> None:
+        limit = self.session_max_generated_tokens
+        if limit is not None and (type(limit) is not int or limit <= 0):
+            raise ValueError("session_max_generated_tokens must be a positive integer or None")
         for name in ("wait_timeout", "freeze_timeout", "drain_timeout"):
             if getattr(self, name) <= 0:
                 raise ValueError(f"CrossWeightUpdateRolloutConfig.{name} must be positive")

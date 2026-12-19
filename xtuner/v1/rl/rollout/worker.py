@@ -547,6 +547,13 @@ class RolloutConfig(BaseModel):
     def model_post_init(self, __context: Any) -> None:
         if self.enable_multimodal_trace_prefix and self.cross_weight_update_rollout is None:
             raise ValueError("enable_multimodal_trace_prefix requires cross_weight_update_rollout request leases")
+        if (
+            self.cross_weight_update_rollout is not None
+            and self.cross_weight_update_rollout.session_max_generated_tokens is not None
+            and self.enable_proxy
+            and not self.session_affinity
+        ):
+            raise ValueError("session_max_generated_tokens requires session_affinity when using the rollout proxy")
 
         default_allow_over_concurrency_ratio = type(self).model_fields["allow_over_concurrency_ratio"].default
         if self.allow_over_concurrency_ratio != default_allow_over_concurrency_ratio:

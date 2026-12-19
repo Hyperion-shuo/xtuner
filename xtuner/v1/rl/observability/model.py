@@ -111,9 +111,11 @@ class ModelRequest:
             self._end_wait(kind, exc, tb)
             status = "completed" if self.data["trace_committed"] else "failed"
             if exc is not None:
-                status = {"CancelledError": "cancelled", "SessionRetiredError": "rejected"}.get(
-                    type(exc).__name__, "failed"
-                )
+                status = {
+                    "CancelledError": "cancelled",
+                    "SessionRetiredError": "rejected",
+                    "SessionBudgetExhausted": "rejected",
+                }.get(type(exc).__name__, "failed")
                 self.data["error"] = {
                     **exception_fields(exc),
                     "phase": "model/gate_wait" if self.data["request_id"] is None else "model/request",

@@ -230,6 +230,8 @@ flowchart LR
 
 `MaxTurns` 与 `ContextLimit` 都记录为 `finish_reason="length"`。训练端所有分段沿用该限制原因，OverlongRLOO 可按尝试过滤。评测仍返回真实成绩。
 
+`CrossWeightUpdateRolloutConfig.session_max_generated_tokens` 默认关闭。开启时每个 SID 固定路由至同一 SessionServer，代理模式需开启 `session_affinity`。单次生成取请求上限和剩余预算的较小值，按后端实际输出 ID 数扣减。换权、改写历史和训练掩码不返还预算。最后一次回复正常交付，后续请求在门控处被拒绝，Mini Agent 沿用 `ContextLimit` 交付已有请求 ID。模型日志的 `session_remaining_tokens` 记录本次生成提交后的余额。会话退休后释放计数。
+
 训练默认`train_on_timeout=False`；显式开启后，仅已完成执行和模型结算的`AGENT_TIMEOUT`可恢复。转换边界按SID导出服务端已提交的完整TITO分支（`observed_request_ids=None`），沿用真实token、logprob、模型版本、共享祖先去重、R3、回滚与pack校验。至少一个有效监督token才恢复为完成样本，奖励使用有限的`timeout_reward`（默认-1），`finish_reason="timeout"`、`agent_terminal="AgentTimeout"`，并在`agent_timeout`保留原Failure。
 
 原执行仍记超时、无评分；恢复或拒绝单独记录`admission/timeout`。无轨迹、无监督或pack拒绝回收半成品并保留原超时Failure。轨迹导出或字段损坏在 `fail_fast=False` 时拒绝恢复并保留原超时，开启时收尾后抛出。`ATTEMPT_TIMEOUT`、`TRIAL_CLEANUP_EXCEPTION` 和其他失败不恢复。恢复样本继续通过Teacher、任务校验和按SID组准入，因此全组相同固定奖励仍会被过滤。

@@ -39,6 +39,7 @@ from .request_gate import (
     PendingBackendError,
     RequestGate,
     RequestLease,
+    SessionBudgetExhausted,
     SessionRetiredError,
     SettlementReceipt,
 )
@@ -518,7 +519,11 @@ class SessionServer:
         self.defer_forward_timeouts = defer_forward_timeouts
         # Cross-weight-update rollout servers are born closed: no request may observe version zero before the first publish.
         self.request_gate = (
-            RequestGate(wait_timeout=cross_weight_update_rollout.wait_timeout, initially_open=False)
+            RequestGate(
+                wait_timeout=cross_weight_update_rollout.wait_timeout,
+                initially_open=False,
+                session_max_generated_tokens=cross_weight_update_rollout.session_max_generated_tokens,
+            )
             if cross_weight_update_rollout is not None
             else None
         )
@@ -1283,10 +1288,24 @@ class SessionServer:
                 async with self.request_gate.request(str(body["session_id"])) as lease:
                     if metrics is not None:
                         metrics.admitted(lease.request_id, lease.model_step)
+                    if lease.remaining_tokens is not None:
+                        # 两种协议都在转发前限长。OpenAI 的 max_completion_tokens 优先级更高，统一成单个上限。
+                        caps = [body.get("max_tokens"), body.pop("max_completion_tokens", None)]
+                        limits = [v for v in caps if v is not None]
+                        if body.get("n", 1) != 1 or any(type(v) is not int or v <= 0 for v in limits):
+                            lease.settlement = SettlementReceipt(True, "not_started")
+                            message = "Session token budget requires n=1 and positive token limits"
+                            return web.json_response(_error_payload(fmt, message, 400), status=400)
+                        body["max_tokens"] = min([lease.remaining_tokens, *limits])
+                        bound_body = body
                     response = await self._forward_request(request, path=path, bound_body=bound_body, lease=lease)
                     if metrics is not None:
                         metrics.data["http_status"] = response.status
                     return response
+        except SessionBudgetExhausted:
+            # 现有 Mini Agent 按 context_length_exceeded 收尾，保留此前真实请求的 ID 和判分流程。
+            message = "context_length_exceeded: session generation token budget exhausted"
+            return web.json_response(_error_payload(fmt, message, 400, "invalid_request_error"), status=400)
         except SessionRetiredError:
             return web.json_response(_error_payload(fmt, "Agent session is retired", 410), status=410)
         except PendingBackendError as exc:
@@ -1370,7 +1389,7 @@ class SessionServer:
                 status=HTTPStatus.NOT_IMPLEMENTED,
             )
 
-        # 只有 URL 已绑定 SID 的请求需要重新编码，其他请求沿用原始字节。
+        # 绑定会话 ID 或调整生成上限后重新编码，其他请求沿用原始字节。
         request_body = await request.read() if bound_body is None else json.dumps(bound_body).encode("utf-8")
         request_data = None
         orig_req_body: Optional[dict] = None
@@ -1570,6 +1589,7 @@ class SessionServer:
         forward_s = time.perf_counter() - forward_start
         # Apply abstract on_response processing
         response_data: Optional[dict] = None
+        generated_tokens = None
         skip_done = bool(is_stream and not trace_response)
         session_error_msg: Optional[str] = None
         if trace_response and request_data and orig_req_body is not None:
@@ -1600,6 +1620,19 @@ class SessionServer:
 
             if response_data is not None:
                 try:
+                    if lease is not None and (
+                        lease.remaining_tokens is not None or current_model_request() is not None
+                    ):
+                        outputs = [response_data] if fmt == FMT_ANTHROPIC else response_data.get("choices", [])
+                        output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+                        if output_ids and all(isinstance(ids, list) for ids in output_ids):
+                            generated_tokens = sum(len(ids) for ids in output_ids)
+                        if lease.remaining_tokens is not None:
+                            # 按后端原始 ID 扣减。后续压缩、回滚或训练掩码不会退回已生成的 token。
+                            if generated_tokens is None or generated_tokens > orig_req_body["max_tokens"]:
+                                lease.remaining_tokens = 0
+                                raise RuntimeError("Missing output_ids or backend exceeded the requested token limit")
+                            lease.remaining_tokens -= generated_tokens
                     trace_start = time.perf_counter()
                     await self.on_response(
                         response_data,
@@ -1626,18 +1659,15 @@ class SessionServer:
             backend_ended = complete or rejected_before_generation
             metrics = current_model_request()
             if metrics is not None:
-                choices = response_data.get("choices", []) if response_data else []
-                outputs = [response_data] if fmt == FMT_ANTHROPIC and response_data else choices
-                output_ids = [_maybe_json_loads(part.get("output_ids")) for part in outputs]
+                if lease.remaining_tokens is not None and terminal == "trace_committed":
+                    metrics.data["session_remaining_tokens"] = lease.remaining_tokens
                 metrics.data.update(
                     backend_ended=backend_ended,
                     trace_committed=terminal == "trace_committed",
                     input_tokens=len(request_data["input_ids"])
                     if request_data is not None and "input_ids" in request_data
                     else None,
-                    generated_tokens=sum(len(ids) for ids in output_ids)
-                    if output_ids and all(isinstance(ids, list) for ids in output_ids)
-                    else None,
+                    generated_tokens=generated_tokens,
                     error={"code": "MODEL_RESPONSE", "phase": "model/trace", "detail": session_error_msg}
                     if session_error_msg
                     else None,

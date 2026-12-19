@@ -370,7 +370,10 @@ def test_template_reaches_real_input_tokens(cpu_ray_and_tokenizer, tmp_path, pro
         app.router.add_post("/v1/messages" if protocol == "anthropic" else "/v1/chat/completions", backend)
         async with (
             TestServer(app) as upstream,
-            session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path)) as (server, url),
+            session_actor(str(upstream.make_url("")).rstrip("/"), str(tmp_path), session_max_generated_tokens=2) as (
+                server,
+                url,
+            ),
         ):
             sid = "review-template-" + protocol
             req = WorkerRequest(
@@ -394,6 +397,14 @@ def test_template_reaches_real_input_tokens(cpu_ray_and_tokenizer, tmp_path, pro
                     assert isinstance(response, dict), response
                     messages += [{"role": "assistant", "content": "ok"}, {"role": "user", "content": "hi"}]
                 ids = list(bridge.observed_request_ids)
+                # 预算刚好用完时最后一轮仍完整交付，再请求才走已有的 ContextLimit 判分路径。
+                from mini_agent import AgentReport, Failure
+                from mini_agent.bridge import ContextLimitReached
+
+                assert isinstance(await bridge.generate(body), ContextLimitReached)
+                report = bridge.finalize_report(Failure("HARNESS_EXIT", "agent", "stopped"))
+                assert report == AgentReport("ContextLimit", None, ids)
+                assert [call["max_tokens"] for call in calls] == [2, 1]
             await server.finish_agent_session.remote(sid, 5)
             exported = await get_store().export_session.remote(sid, ids)
             expected = 3 if thinking else 4

@@ -20,6 +20,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from xtuner.v1.rl.rollout.request_gate import RequestGate
 from xtuner.v1.rl.rollout.session_server import SessionServer
+from xtuner.v1.rl.rollout.trace_store import TextPrefix
 
 
 def _chat_response(*, finish_reason: str = "stop", status: int = 200) -> web.Response:
@@ -62,7 +63,9 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.session_server.tokenizer = Mock()
         self.session_server.tokenizer.apply_chat_template.return_value = "rendered prompt"
         self.session_server.tokenizer.encode.return_value = [101, 102]
-        self.session_server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        self.session_server.store = SimpleNamespace(
+            search_text=SimpleNamespace(remote=AsyncMock(return_value=TextPrefix(0, 0, 0, False, [])))
+        )
         self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
         self.on_response = AsyncMock(return_value=None)
         self.session_server.on_response = self.on_response
@@ -92,6 +95,54 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         }
         payload.update(overrides)
         return payload
+
+    async def test_session_budget_survives_publication_and_stops_before_forward(self):
+        gate = RequestGate(wait_timeout=2, session_max_generated_tokens=5)
+        self.session_server.request_gate = gate
+        url = "/v1/chat/completions"
+
+        async def generate(ids, **kwargs):
+            reply = json.loads(_chat_response().body)
+            reply["choices"][0]["output_ids"] = ids
+            self.upstream_response = web.json_response(reply)
+            response = await self.proxy_client.post(url, json=self._payload(**kwargs))
+            self.assertEqual(response.status, 200)
+            return json.loads(self.upstream_calls[-1]["body"])
+
+        # 本轮最多生成 4 个，实际仅返回 2 个。换权和改写历史后仍有 3 个。
+        self.assertEqual((await generate([1, 2], max_tokens=4))["max_tokens"], 4)
+        await gate.seal(1)
+        await gate.drain(1)
+        await gate.install_version(1, 1)
+        await gate.reopen(1)
+        fresh = [{"role": "user", "content": "summary"}]
+        last = await generate([3, 4, 5], messages=fresh, max_completion_tokens=20)
+        self.assertEqual(last["max_tokens"], 3)
+        self.assertNotIn("max_completion_tokens", last)
+        await gate.seal(2)
+        exhausted = await self.proxy_client.post(url, json=self._payload())
+        self.assertEqual(exhausted.status, 400)
+        self.assertIn("context_length_exceeded", await exhausted.text())
+        self.assertEqual(len(self.upstream_calls), 2)
+        self.assertEqual(self.on_response.await_count, 2)
+        await gate.drain(1)
+        await gate.finish_agent_session("session-0", 1)
+        self.assertEqual((await self.proxy_client.post(url, json=self._payload())).status, 410)
+        await gate.install_version(2, 2)
+        await gate.reopen(2)
+        self.assertEqual((await generate([1], session_id="another"))["max_tokens"], 5)
+
+    async def test_session_budget_rejects_missing_or_excess_output_ids(self):
+        self.session_server.request_gate = RequestGate(wait_timeout=2, session_max_generated_tokens=1)
+        for sid, ids in (("missing", None), ("over", [1, 2])):
+            reply = json.loads(_chat_response().body)
+            reply["choices"][0]["output_ids"] = ids
+            self.upstream_response = web.json_response(reply)
+            response = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id=sid))
+            self.assertEqual(response.status, 500)
+            self.assertIn("token limit", await response.text())
+            await self.session_server.request_gate.finish_agent_session(sid, 1)
+        self.on_response.assert_not_awaited()
 
     async def test_request_waits_closed_and_returns_the_lease_id_after_publish(self):
         request = asyncio.create_task(self.proxy_client.post("/v1/chat/completions", json=self._payload()))
