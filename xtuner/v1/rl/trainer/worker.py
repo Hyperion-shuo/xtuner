@@ -126,6 +126,7 @@ class WorkerConfig(BaseModel):
     sp_size: int = 1
     pack_max_length: int
     staleness_bins: tuple[int, int] | None = None
+    task_metric_names: tuple[str, ...] = ()
     ref_load_from: str | Path | None = None
     ref_model_fsdp_cfg: FSDPConfig | None = None
     log_dir: str | Path | None = None
@@ -222,6 +223,7 @@ class WorkerLogItem(TypedDict):
     mismatch_metrics: NotRequired[dict[str, float]]
     rollout_is_metrics: NotRequired[dict[str, float]]
     staleness_metrics: NotRequired[dict[str, float]]
+    bkl_scores: NotRequired[list[float]]
     retained_tokens: NotRequired[tuple[int, list[int]]]
     train_metrics: list[WorkerTrainLogItem]
     sft_train_metrics: NotRequired[dict[str, float]]

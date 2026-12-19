@@ -4,6 +4,8 @@ it."""
 from __future__ import annotations
 
 import contextvars
+import hashlib
+import json
 import time
 from contextlib import ExitStack
 from typing import Any, Literal
@@ -13,6 +15,35 @@ from .events import Observation, Span, exception_fields
 
 
 _request: contextvars.ContextVar[ModelRequest | None] = contextvars.ContextVar("observed_model_request", default=None)
+
+
+def previous_tool_turn(messages: list[dict]) -> str | None:
+    """Hash only the most recent complete exchange, never the full history or raw payload."""
+    i = len(messages)
+    while i and messages[i - 1].get("role") == "tool":
+        i -= 1
+    if not i or i == len(messages):
+        return None
+    assistant = messages[i - 1]
+    calls = assistant.get("tool_calls") or []
+    if assistant.get("role") != "assistant" or len(calls) != len(messages) - i:
+        return None
+    replies = {m.get("tool_call_id"): m for m in messages[i:]}
+    if len(replies) != len(calls):
+        return None
+    # 匹配完整回执后再移除动态 ID，工具顺序按调用顺序对齐，消息本身保持不变。
+    pairs = []
+    for call in calls:
+        cid = call.get("id")
+        if not cid or cid not in replies:
+            return None
+        reply = replies.pop(cid)
+        pairs.append(
+            ({k: v for k, v in call.items() if k != "id"}, {k: v for k, v in reply.items() if k != "tool_call_id"})
+        )
+    turn = ({k: v for k, v in assistant.items() if k != "tool_calls"}, pairs)
+    data = json.dumps(turn, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.blake2b(data.encode(), digest_size=16).hexdigest()
 
 
 class ModelRequest:
@@ -43,6 +74,24 @@ class ModelRequest:
             self.wait.__enter__()
             self.scope = scope.pop_all()
         return self
+
+    def observe_tools(self, messages: list[dict], assistant: dict, text_prefixes: tuple[str, ...] = ()) -> None:
+        # 本轮工具返回要到下次请求才能看到。观测失败不能中断推理。
+        self.data["tool_turn"] = bool(assistant.get("tool_calls"))
+        try:
+            self.data["previous_tool_turn"] = previous_tool_turn(messages)
+            # 文本动作协议将回执放在下一条 user 消息里，由使用方按 harness 选择口径。
+            if (
+                len(messages) >= 2
+                and messages[-2].get("role") == "assistant"
+                and messages[-1].get("role") == "user"
+                and isinstance(messages[-1].get("content"), str)
+                and messages[-1]["content"].startswith(text_prefixes)
+            ):
+                data = json.dumps(messages[-2:], sort_keys=True, ensure_ascii=False)
+                self.data["previous_text_turn"] = hashlib.blake2b(data.encode(), digest_size=16).hexdigest()
+        except (AttributeError, TypeError, ValueError, RecursionError):
+            self.data["previous_tool_turn"] = None
 
     def admitted(self, request_id: str, version: int) -> None:
         self.data.update(request_id=request_id, model_version=version)

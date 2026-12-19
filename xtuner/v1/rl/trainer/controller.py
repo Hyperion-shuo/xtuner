@@ -45,7 +45,9 @@ class _PreparedBatch(TypedDict):
     distillation_reward_observations: list[tuple[RolloutState, float]]
 
 
-def _retention_metrics(prepared: _PreparedBatch, plan: PackPlan, logs: list[WorkerLogItem]) -> dict[str, float]:
+def _retention_metrics(
+    prepared: _PreparedBatch, plan: PackPlan, logs: list[WorkerLogItem], task_names: tuple[str, ...] = ()
+) -> dict[str, float]:
     """Combine SP shards once per DP replica, then merge branches of the same session."""
     replicas = len(logs) // len(plan.ranks)
     items = prepared["rollout_items"]
@@ -56,9 +58,13 @@ def _retention_metrics(prepared: _PreparedBatch, plan: PackPlan, logs: list[Work
         for index, counts in zip(rank.global_indices, zip(*shards.values(), strict=True), strict=True):
             kept[index] = sum(counts)
 
+    group_counts = dict.fromkeys(task_names, 0)
+    mixed_counts = dict.fromkeys(task_names, 0)
+    token_counts = dict.fromkeys(task_names, 0)
     index = sessions = active = groups = mixed = 0
     for group in prepared["reward_groups"]:
         rewards = group["rewards"]
+        start = index
         surviving = set()
         for cluster in group["cluster_indices"]:
             if cluster is not None and kept[index]:
@@ -67,7 +73,14 @@ def _retention_metrics(prepared: _PreparedBatch, plan: PackPlan, logs: list[Work
         sessions += len(rewards)
         active += len(surviving)
         groups += int(bool(surviving))
-        mixed += int(len({rewards[i] for i in surviving}) > 1)
+        varied = int(len({rewards[i] for i in surviving}) > 1)
+        mixed += varied
+        if task_names:
+            name = items[start].task_name
+            assert name is not None
+            group_counts[name] += 1
+            mixed_counts[name] += varied
+            token_counts[name] += sum(kept[start:index])
 
     if not sessions:
         return {}
@@ -77,6 +90,12 @@ def _retention_metrics(prepared: _PreparedBatch, plan: PackPlan, logs: list[Work
         "train_policy/group_retained_ratio": groups / len(prepared["reward_groups"]),
         "train_policy/group_reward_variation_retained_ratio": mixed / len(prepared["reward_groups"]),
     }
+    total_tokens = sum(token_counts.values())
+    for name, count in group_counts.items():
+        if total_tokens:
+            result[f"task_batch/token_pct/{name}"] = 100 * token_counts[name] / total_tokens
+        if count:
+            result[f"task_policy/group_variation_retained_pct/{name}"] = 100 * mixed_counts[name] / count
     return result
 
 
@@ -236,6 +255,7 @@ class TrainingController:
         token_stats: TokenStats | None = None,
         raw_rewards_sum: float = 0.0,
         raw_rewards_count: int = 0,
+        task_names: tuple[str, ...] = (),
     ) -> dict[str, float]:
         """Assemble the complete ``data_info`` step log from one fit's phases.
 
@@ -253,6 +273,7 @@ class TrainingController:
                 ``advantages/*`` use the effective action-token口径.
             raw_rewards_sum (float): Producer-side raw reward sum used by ``raw_rewards/mean``.
             raw_rewards_count (int): Producer-side raw reward count used by ``raw_rewards/mean``.
+            task_names: Configured names for per-task batch metrics.
 
         Returns:
             dict[str, float]: The step statistics dictionary.
@@ -337,8 +358,19 @@ class TrainingController:
             info_dict["tool_calls/min"] = float(tool_calls_t.min().item())
             info_dict["tool_calls/max"] = float(tool_calls_t.max().item())
         info_dict.update(pack_plan.metrics)
+        if task_names and prepared["reward_groups"]:
+            # 组占比以实际入训的组为分母，不依赖是否回传策略掩码。
+            counts = dict.fromkeys(task_names, 0)
+            offset = 0
+            for group in prepared["reward_groups"]:
+                name = prepared["rollout_items"][offset].task_name
+                assert name is not None
+                counts[name] += 1
+                offset += len(group["cluster_indices"])
+            for name, count in counts.items():
+                info_dict[f"task_batch/group_pct/{name}"] = 100 * count / len(prepared["reward_groups"])
         if log_infos and "retained_tokens" in log_infos[0]:
-            info_dict.update(_retention_metrics(prepared, pack_plan, log_infos))
+            info_dict.update(_retention_metrics(prepared, pack_plan, log_infos, task_names))
             for log in log_infos:
                 del log["retained_tokens"]
         # WorkerLogItem is a TypedDict; dynamic-key reads below need a plain dict view.
@@ -654,6 +686,7 @@ class TrainingController:
             token_stats=token_stats,
             raw_rewards_sum=raw_rewards_sum,
             raw_rewards_count=raw_rewards_count,
+            task_names=getattr(worker_cfg, "task_metric_names", ()),
         )
         data_info.update(self._critic_log_scalars(critic_log_infos))
         data_info.update({f"time/{name}": value for name, value in timers.items()})

@@ -175,6 +175,8 @@ class BaseProduceContext:
         # the training step they are being generated for.
         for item in rollout_state:
             item.extra_fields["producer_future_step"] = self.train_step
+            # 同一题库可由多个 harness 采样，观测需要在进入回放缓冲之前区分任务。
+            item.extra_fields["producer_task_name"] = self.task_name
 
         inherited_tokens = sum(len(item.response_ids or []) for item in rollout_state)
         start = time.perf_counter()

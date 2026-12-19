@@ -282,12 +282,14 @@ class ActorWorker(RoleWorker):
         all_rollout_is_metrics: list[dict[str, float]] = []
         all_mismatch_metrics: list[dict[str, float]] = []
         bins = self.config.staleness_bins
+        task_names = getattr(self.config, "task_metric_names", ())
         metrics = (
             StalenessMetrics(
                 bins,
                 batch.attrs["rollout_idx"],
                 self.device,
                 kpop=not getattr(self.loss_cfg, "uses_loss_staleness", False),
+                task_names=task_names,
             )
             if bins
             else None
@@ -318,7 +320,8 @@ class ActorWorker(RoleWorker):
                 )
                 observe = None
                 if metrics is not None and batch.versions is not None:
-                    observe = partial(metrics.observe, batch.pack_versions(full_pack))
+                    names = [batch.task_names[i] for i in full_pack.indices] if task_names else None
+                    observe = partial(metrics.observe, batch.pack_versions(full_pack), tasks=names)
                 mismatch_metrics, rollout_is_metrics = ctx.compute_rollout_is(
                     self.sp_mesh, seq_ctx.seq_lens_q, observe=observe
                 )
@@ -346,6 +349,8 @@ class ActorWorker(RoleWorker):
 
         if metrics is not None:
             worker_log_item["staleness_metrics"] = metrics.scalars()
+            if task_names and metrics.bkl_scores:
+                worker_log_item["bkl_scores"] = torch.stack(metrics.bkl_scores).tolist()
         if all_mismatch_metrics:
             mismatch_metrics = merge_rollout_is_metrics(all_mismatch_metrics, self.device)
             if mismatch_metrics:

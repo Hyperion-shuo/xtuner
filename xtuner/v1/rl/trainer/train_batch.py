@@ -96,6 +96,7 @@ class TrainBatch:
         track_versions: bool = False,
         loss_age_bins: int = 0,
     ) -> None:
+        self.task_names = [s.task_name for s in states] if track_versions else []
         # Borrow version lists only on the replica that observes the gathered pack.
         self.versions = (
             [(len(s.response_ids or []), s.response_model_steps) for s in states] if track_versions else None

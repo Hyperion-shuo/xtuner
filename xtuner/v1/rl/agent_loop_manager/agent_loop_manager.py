@@ -15,9 +15,9 @@ from xtuner.v1.rl.judger import ComposedJudgerConfig, JudgerConfig, build_judger
 from xtuner.v1.rl.replay_buffer import ReplayBuffer
 from xtuner.v1.rl.rollout import RolloutController
 from xtuner.v1.rl.rollout.cross_weight_update_rollout import CrossWeightUpdateRolloutConfig
-from xtuner.v1.rl.utils import await_cancellable_tasks
 from xtuner.v1.utils import get_logger
 
+from .flex_window import FlexWindow
 from .produce_utils import (
     _MANAGER_STATE_PATH,
     _STATUS_POLL_INTERVAL_S,
@@ -41,7 +41,6 @@ from .producer import (
     SyncProduceStrategyConfig,
 )
 from .sampler import Sampler, SamplerConfig
-from .flex_window import FlexWindow
 
 
 if TYPE_CHECKING:
@@ -116,6 +115,10 @@ class AgentLoopManagerConfig(BaseModel):
         tasks (list[TaskSpecConfig] | TaskSpecConfig): One task config or a
             list of task configs. Task names must be unique when a list is
             provided.
+        flex_pending_extra_ratio: Additional in-flight groups as a fraction of each
+            task's quota, rounded up. None preserves one extra group per task.
+        flex_min_backfill_questions: Tasks with fewer prompts per epoch cannot
+            fill other tasks' missing groups. Zero keeps backfill enabled for all tasks.
 
     **Examples:**
 
@@ -137,6 +140,8 @@ class AgentLoopManagerConfig(BaseModel):
     model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
 
     tasks: list[TaskSpecConfig] | TaskSpecConfig
+    flex_pending_extra_ratio: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    flex_min_backfill_questions: int = Field(default=0, ge=0)
 
     def build(
         self,
@@ -184,12 +189,22 @@ class AgentLoopManagerConfig(BaseModel):
                 )
             )
 
+        # 采样器已经按配方过滤题目，长度按 prompt 计，尚未展开每题的 K 条轨迹。
+        no_backfill_tasks = frozenset(
+            t.task_name
+            for t in task_runners
+            if self.flex_min_backfill_questions and len(t.sampler) < self.flex_min_backfill_questions
+        )
         return AgentLoopManager(
             task_runners=task_runners,
             replay_buffer=replay_buffer,
             rollout_controller=rollout_controller,
             logger=logger,
             cross_weight_update_rollout=cross_weight_update_rollout,
+            flex_window=FlexWindow(
+                pending_extra_ratio=self.flex_pending_extra_ratio,
+                no_backfill_tasks=no_backfill_tasks,
+            ),
         )
 
 
@@ -212,6 +227,8 @@ class AgentLoopManager:
         rollout_controller: RolloutController,
         logger=None,
         cross_weight_update_rollout: CrossWeightUpdateRolloutConfig | None = None,
+        *,
+        flex_window: FlexWindow | None = None,
     ):
         if not task_runners:
             raise ValueError("AgentLoopManager requires at least one task runner.")
@@ -230,7 +247,7 @@ class AgentLoopManager:
         self.name = task_runners[0].task_name if len(task_runners) == 1 else "multi_task"
         self.logger = get_logger() if logger is None else logger
         self.task_names = [task.task_name for task in task_runners]
-        self._flex = FlexWindow()
+        self._flex = flex_window if flex_window is not None else FlexWindow()
         # One stable production ledger for the manager lifetime. Windows update targets and the consume step;
         # groups delivered after a window returns add their increments to the next report.
         self._produce_progress = ProduceProgress.build(

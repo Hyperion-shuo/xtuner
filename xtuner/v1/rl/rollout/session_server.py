@@ -6,9 +6,8 @@ import re
 import time
 from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
-from functools import cached_property, partial, reduce
+from functools import cached_property, partial
 from http import HTTPStatus
-from operator import add
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, List, Literal, Optional
@@ -50,7 +49,7 @@ from .session_routing import (
     validate_client_max_size,
 )
 from .trace_selection import _trace_message_key
-from .trace_store import TextPrefix, TokenizedSegment, get_store, slice_delta_after_prefix
+from .trace_store import TokenizedSegment, get_store, slice_delta_after_prefix
 from .utils import routed_expert_row_count
 
 
@@ -475,6 +474,8 @@ class SessionServer:
     request_gate: RequestGate | None = None
     defer_forward_timeouts: bool = False
     observation_dir: str | None = None
+    observe_tool_turns: bool = False
+    text_tool_result_prefixes: tuple[str, ...] = ()
     run_id: str | None = None
 
     def __init__(
@@ -502,6 +503,8 @@ class SessionServer:
             if cross_weight_update_rollout is None:
                 raise ValueError("Multimodal trace prefix reuse requires SessionServer request leases")
         self.multimodal_trace_image_token_id = multimodal_trace_image_token_id
+        self.observe_tool_turns = getattr(cross_weight_update_rollout, "observe_tool_turns", False)
+        self.text_tool_result_prefixes = getattr(cross_weight_update_rollout, "text_tool_result_prefixes", ())
         self.worker_base_url = worker_base_url.rstrip("/")
         self.observation_dir = observation_dir
         self.run_id = run_id
@@ -849,6 +852,8 @@ class SessionServer:
         # transcripts share one message-key contract; the template sorts anyway, so rendering is unchanged.
         if self._reorders_parallel_tool_results:
             messages = sort_tool_messages(messages)
+        if self.observe_tool_turns and (metrics := current_model_request()) is not None:
+            metrics.observe_tools(messages, assistant_msg, self.text_tool_result_prefixes)
         images = collect_image_data(messages)
         if images:
             prompt_ids = worker_resp.get("prompt_token_ids")

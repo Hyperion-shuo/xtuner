@@ -23,11 +23,15 @@ class CrossWeightUpdateRolloutConfig:
         wait_timeout (float): Maximum time an LLM request may wait for admission to reopen.
         freeze_timeout (float): Budget for freezing topology and for the install/resume/reopen control batch.
         drain_timeout (float): Maximum time to wait for already admitted requests to settle.
+        observe_tool_turns (bool): Journal tool-use flags and complete exchange fingerprints.
+        text_tool_result_prefixes: Recognize text tool replies delivered as user messages.
     """
 
     wait_timeout: float = 7200
     freeze_timeout: float = 30
     drain_timeout: float = 3900
+    observe_tool_turns: bool = False
+    text_tool_result_prefixes: tuple[str, ...] = ()
 
     # TODO(timeout-reconciliation): wait_timeout bounds only per-request admission (a timeout fails that Agent
     # request, not training). freeze_timeout currently bounds both individual pause stages and the shared

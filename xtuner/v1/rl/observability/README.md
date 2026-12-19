@@ -95,3 +95,9 @@ HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚�
 创建明确返回 429 时，采样器在原 Trial 收尾后保留当前并发槽，等待 `rate_limit_backoff_s`（默认 5 秒）才允许补样，观测阶段为 `dispatch/rate_limit_backoff`。这防止失败组即时补样放大请求压力；原创建不重试，取消仍可打断等待。Retry-After 目前用于诊断，未改写该配置预算。
 
 排查单次 Attempt 时先按 SID 查看原始评分、准入和资源记录，再用追踪定位 Ray Trial 与逐次模型请求的耗时。相关回归见 `tests/rl/test_rollout_observability.py` 和 `tests/rl/test_rollout_otel_smoke.py`。
+
+### 按调度任务关联工具轮
+
+Trial 的 `task_name` 优先取生产端在采样时写入的 `producer_task_name`。一个数据源可对应多个执行方式，按运行 ID 和 SID 关联模型日志，避免仅按题目归类。
+
+`CrossWeightUpdateRolloutConfig.observe_tool_turns` 默认关闭。开启后，`model_request` 增加 `tool_turn` 布尔值以及 `previous_tool_turn` 摘要。当前回复有一个或多个结构化工具调用即算一轮。下一请求携带完整工具回执时，先按调用 ID 配对，再去掉动态 ID，对助手消息、调用与结果计算摘要。文本协议可以通过 `text_tool_result_prefixes` 指定 user 回执前缀，生成 `previous_text_turn` 摘要。这些字段不保存原文，不影响输出、采样和训练标签。末轮未回传的结果无法比较。测试见 `tests/rl/test_task_diagnostics.py`。

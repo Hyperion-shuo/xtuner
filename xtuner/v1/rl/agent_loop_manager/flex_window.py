@@ -6,9 +6,11 @@ while remaining 100% backward-compatible with `cx16d`'s 16-domain `TARGET`.
 """
 
 import asyncio
-from collections import Counter
+import math
 import os
 import time
+from collections import Counter
+
 
 # Default legacy 16-domain target (preserved for cx16d compatibility)
 TARGET = {
@@ -40,13 +42,34 @@ def _headroom(q: int, num_domains: int) -> int:
     return 2 if num_domains >= 12 else max(2, (q + 1) // 2)
 
 
-def pending_limit(q: int, ready: int, num_domains: int = 16) -> int:
-    h = _headroom(q, num_domains)
-    return 0 if ready >= q + h else min(q + 1, q + h + 3 - ready)
+def pending_limit(
+    q: int,
+    ready: int,
+    num_domains: int = 16,
+    *,
+    pending_extra_ratio: float | None = None,
+    allow_backfill: bool = True,
+) -> int:
+    """Limit pending groups per task, shrinking the allowance as ready groups accumulate."""
+    h = _headroom(q, num_domains) if allow_backfill else 0
+    if ready >= q + h:
+        return 0
+    extra = 1 if pending_extra_ratio is None else math.ceil(q * pending_extra_ratio)
+    # Retain the ready + pending guard, allowing the requested initial window at ready=0.
+    return min(q + extra, q + max(h + 3, extra) - ready)
 
 
 class FlexWindow:
-    def __init__(self, target: dict[str, int] | None = None, steps: int | None = None):
+    def __init__(
+        self,
+        target: dict[str, int] | None = None,
+        steps: int | None = None,
+        *,
+        pending_extra_ratio: float | None = None,
+        no_backfill_tasks: frozenset[str] = frozenset(),
+    ):
+        self.pending_extra_ratio = pending_extra_ratio
+        self.no_backfill_tasks = no_backfill_tasks
         self.step = 0
         self.target: dict[str, int] | None = dict(target) if target else None
         self.size: int = sum(self.target.values()) if self.target else SIZE
@@ -65,6 +88,11 @@ class FlexWindow:
         tgt = self.target or dict(TARGET)
         return dict(step=self.step, used=dict(self.used), missed=dict(self.missed), target=dict(tgt), steps=self.steps)
 
+    def _batch_cap(self, name: str, q: int) -> int:
+        if name in self.no_backfill_tasks:
+            return q
+        return q + _headroom(q, len(self.target or TARGET))
+
     def restore(self, state) -> None:
         if not isinstance(state, dict) or not isinstance(state.get("target"), dict) or not state["target"]:
             raise ValueError("Flex quota checkpoint is missing or incompatible")
@@ -78,12 +106,11 @@ class FlexWindow:
         if type(step) is not int or not 0 <= step <= self.steps or set(used) != set(tgt) or set(missed) != set(tgt):
             raise ValueError("Invalid flex quota checkpoint")
         for name, q in tgt.items():
-            h = _headroom(q, len(tgt))
             if (
                 type(used[name]) is not int
                 or type(missed[name]) is not int
                 or not 0 <= missed[name] <= step
-                or not 0 <= used[name] <= (step - missed[name]) * (q + h)
+                or not 0 <= used[name] <= (step - missed[name]) * self._batch_cap(name, q)
                 or (used[name] == 0) != (missed[name] == step)
             ):
                 raise ValueError("Invalid domain counters")
@@ -97,7 +124,7 @@ class FlexWindow:
         # The last batch must cover any domain still absent from the run.
         if self.step == self.steps - 1 and any(not self.used[n] and not ready[n] for n in tgt):
             return None
-        cap = {n: min(ready[n], q + _headroom(q, len(tgt))) for n, q in tgt.items()}
+        cap = {n: min(ready[n], self._batch_cap(n, q)) for n, q in tgt.items()}
         if sum(cap.values()) < size:
             return None
         take = {n: min(ready[n], q) for n, q in tgt.items()}
@@ -111,7 +138,9 @@ class FlexWindow:
         self._bind_target(sizes)
         assert self.target is not None
         if {k: int(v) for k, v in sizes.items()} != self.target or step != self.step + 1 or step > self.steps:
-            raise ValueError(f"Unexpected flex schedule step={step} after={self.step}, sizes={sizes}, expected={self.target}")
+            raise ValueError(
+                f"Unexpected flex schedule step={step} after={self.step}, sizes={sizes}, expected={self.target}"
+            )
         strategies = {t.task_name: t.produce_strategy for t in runners}
         next_log = 0.0
         while True:
@@ -127,7 +156,14 @@ class FlexWindow:
                 if await replay.is_ready(take):
                     return take
             for n, q in self.target.items():
-                await strategies[n].refill_flex(contexts[n], pending_limit(q, ready[n], len(self.target)))
+                limit = pending_limit(
+                    q,
+                    ready[n],
+                    len(self.target),
+                    pending_extra_ratio=self.pending_extra_ratio,
+                    allow_backfill=n not in self.no_backfill_tasks,
+                )
+                await strategies[n].refill_flex(contexts[n], limit)
             await asyncio.sleep(0.5)
 
     def record(self, take, groups, logger):

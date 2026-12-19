@@ -41,7 +41,7 @@ def observe_trial(fn: SampleFn) -> SampleFn:
             "task_key": list(state.extra_fields["task"]["key"]),
             "group_id": state.group_id,
             "rollout_id": state.rollout_id,
-            "task_name": state.task_name,
+            "task_name": state.extra_fields.get("producer_task_name") or state.task_name,
             "dispatch_mode": self.config.dispatch_mode,
             "producer_step": state.extra_fields.get("producer_future_step"),
         }

@@ -48,6 +48,7 @@ from xtuner.v1.rl.rollout.worker import RolloutConfig
 from xtuner.v1.rl.rollout.worker_registry import WorkerLifecycleState
 from xtuner.v1.rl.trace import TraceConfig, close_trace, configure_trace
 from xtuner.v1.rl.trainer.controller import TrainingController
+from xtuner.v1.rl.trainer.staleness import bkl_percentiles
 from xtuner.v1.rl.trainer.worker import WorkerConfig, WorkerLogItem
 from xtuner.v1.rl.utils import (
     AcceleratorResourcesConfig,
@@ -1352,7 +1353,10 @@ class BaseRLTrainer:
                 k: v for k, v in data_info.items() if k not in benchmark_data_info_keys and not k.startswith("time/")
             }
             all_scalars.update(
-                {k if k.startswith("train_policy/") else f"response/{k}": v for k, v in response_data_info.items()}
+                {
+                    k if k.startswith(("train_policy/", "task_batch/", "task_policy/")) else f"response/{k}": v
+                    for k, v in response_data_info.items()
+                }
             )
             all_scalars.update({k: v for k, v in data_info.items() if k.startswith("time/")})
             throughput_benchmark = self._compute_benchmark_metrics(
@@ -1373,6 +1377,10 @@ class BaseRLTrainer:
             worker_log_items = train_info["workers_log_item"]
             rank0_log_item = worker_log_items[0]
             all_scalars.update(rank0_log_item.get("staleness_metrics", {}))
+            # Only one worker per TP/SP group observed each sequence.
+            bkl_scores = [v for item in worker_log_items for v in item.pop("bkl_scores", [])]
+            if bkl_scores:
+                all_scalars.update(bkl_percentiles(bkl_scores))
             rank0_rollout_is_metrics = rank0_log_item.get("rollout_is_metrics", {})
             rank0_mismatch_metrics = rank0_log_item.get("mismatch_metrics", {})
             rank0_rollout_entropy = rank0_log_item.get("rollout_entropy", 0.0)
