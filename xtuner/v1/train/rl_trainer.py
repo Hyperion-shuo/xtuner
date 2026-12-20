@@ -1549,6 +1549,7 @@ class BaseRLTrainer:
                             "finish_info": data.extra_fields.get("agent_finish_info", None),
                             "tool_calls": data.extra_fields.get("agent_tool_calls", None),
                             "session_id": str(data.session_id) if data.session_id is not None else None,
+                            "request_ids": data.extra_fields.get("request_ids"),
                             "segment_index": (
                                 data.train_meta.segment_index
                                 if data.train_meta is not None

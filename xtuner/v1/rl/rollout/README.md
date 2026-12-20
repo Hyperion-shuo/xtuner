@@ -10,4 +10,6 @@
 
 所有模式都返回命中字符数、有效片段数、token 数和路由完整性。字符数用于截取渲染后的字符串，token 数用于切分路由。存在路由缺失时，推理端不能跳过前缀的路由计算。只释放父节点后，仍可能匹配到没有有效片段的文本路径。
 
-回归见 `tests/rl/test_trace_store.py::TestTextPrefix`、`tests/rl/test_session_server_trace.py` 和 `tests/rl/test_session_server_multimodal.py::TestMultimodalTITO`。
+显式续写按父请求定位已提交节点。若上一轮已生成 `<|observation|>`，下一轮输入增量会跳过重复停止符及其前导换行，Trie 的原始边仍保留模板文本。`continuation_path` 沿这些原始边还原父路径，推理继续使用已提交的 token IDs。训练日志 `train_rollout_*.jsonl` 的 `agent.request_ids` 记录当前分段的请求路径，缺少来源时为 `null`。
+
+回归见 `tests/rl/test_trace_sessions_v3.py::TestAssistantContinuation`、`tests/rl/test_trace_store.py::TestTextPrefix`、`tests/rl/test_session_server_trace.py` 和 `tests/rl/test_session_server_multimodal.py::TestMultimodalTITO`。

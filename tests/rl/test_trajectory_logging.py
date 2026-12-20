@@ -287,6 +287,7 @@ class TestTrajectoryLogging(unittest.TestCase):
             ]
         ]
         trajectory_path = self.output_dir / "train_rollout_1.jsonl"
+        data_groups[0][0].extra_fields["request_ids"] = ["parent", "continuation"]
 
         self.trainer._save_trajectories(data_groups, trajectory_path)
 
@@ -300,6 +301,7 @@ class TestTrajectoryLogging(unittest.TestCase):
         self.assertIsNone(rows[1]["agent"]["artifacts"])
         self.assertEqual(trajectory_path.read_text(encoding="utf-8").count('"large_blob"'), 1)
         self.assertEqual([row["agent"]["segment_index"] for row in rows], [0, 1])
+        self.assertEqual([row["agent"]["request_ids"] for row in rows], [["parent", "continuation"], None])
         self.assertEqual([row["agent"]["tool_calls"] for row in rows], [1, 1])
         self.assertTrue(all(row["agent"]["segment_count"] == 2 for row in rows))
         self.assertTrue(all(row["agent"]["session_id"] == "12345678901234567890" for row in rows))

@@ -2,6 +2,7 @@
 
 - TestAssistantContinuation
   - test_continuation 验证已提交的父请求、真实输入、掩码和跨版本轨迹。
+  - test_shared_stop_continuation 验证工具停止符去重后续写仍挂在截断父轮下。
 """
 
 from uuid import uuid4
@@ -11,7 +12,7 @@ import pytest
 import ray
 from mini_agent import Failure
 
-from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment, slice_delta_after_prefix
 
 
 @pytest.fixture(scope="module")
@@ -465,6 +466,33 @@ def test_legacy_strict_and_partial_exports_share_the_same_trie(store):
 
 class TestAssistantContinuation:
     """验证同一会话内的原始采样、输入掩码和跨版本路由。"""
+
+    def test_shared_stop_continuation(self, store) -> None:
+        # 工具停止符已由模型生成，下一轮只编码回执，但树边仍保留模板的换行和停止符。
+        stop = "<|observation|>"
+        history = [{"role": "assistant", "content": "call"}, {"role": "tool", "content": "result"}]
+        call = segment("call", [2, 154829], "tool", 0, assistant=True)
+        call.shared_stop_text = stop
+        write_turn(store, "s", "", [segment("P", [1], "tool", 0), call], history[:1])
+        prompt = "Pcall\n" + stop + "result"
+        prefix = ray.get(store.search_text.remote("s", prompt, "prepare"))
+        delta = slice_delta_after_prefix(prompt, prefix.matched_chars, prefix.shared_stop_text)
+        assert delta == "result"
+        ray.get(store.insert.remote("s", prompt, segment(delta, [3], "parent", 0)))
+        cut = segment("\x00parent:truncated/", [4, 5], "parent", 0, assistant=True)
+        parent = [*history, {"role": "assistant", "reasoning_content": "cut", "content": ""}]
+        write_turn(store, "s", prompt, [cut], parent, finish="length")
+
+        key, ids, _ = ray.get(store.continuation_path.remote("s", "parent", history, None))
+        assert ids == [1, 2, 154829, 3, 4, 5]
+        assert key == prompt + cut.text
+        suffix = segment("\x00child:suffix/", [6], "child", 1)
+        reply = segment("output/", [7], "child", 1, assistant=True)
+        write_turn(store, "s", key, [suffix, reply], [*history, {"role": "assistant", "content": "done"}])
+        (trace,) = ray.get(store.export_session.remote("s", ["tool", "parent", "child"]))
+        assert trace["request_ids"] == ["tool", "parent", "child"]
+        assert trace["input_ids"] == ids + [6, 7]
+        assert trace["labels"] == [-100, 2, 154829, -100, 4, 5, -100, 7]
 
     @pytest.mark.parametrize("finish,output", [("stop", [11, 12]), ("length", [13]), ("stop", [])])
     def test_continuation(self, store, finish, output):

@@ -47,6 +47,8 @@ SessionServer 的普通文本查树使用 [search_text](xtuner/v1/rl/rollout/REA
 
 修改 mini_agent 的逐请求上限或 assistant 续写时，同步检查 [Bridge 协议](plugins/mini_agent/README.md)、TrialAgentLoop、RolloutConfig、SessionServer 和 TraceStore。保持默认关闭。运行 tests/plugins/mini_agent/test_bridge.py、tests/rl/test_trace_sessions_v3.py 和 tests/rl/test_session_server_multimodal.py。任务提示词由 Harness 提供。
 
+续写沿已提交的 Trie 原始边定位父轮。共享停止符去重只影响新增输入，不能使用去重后的片段文本重建路径。训练轨迹按段记录有序的 `agent.request_ids`，回归见 `tests/rl/test_trajectory_logging.py`。
+
 ### Actor 陈旧度诊断
 
 修改训练版本分桶时同步检查 [诊断口径](xtuner/v1/rl/trainer/README.md) 和 tests/rl/test_staleness_metrics.py。沿用 replay 阈值，每个 TP × SP 副本组只贡献一份统计。

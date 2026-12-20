@@ -765,16 +765,19 @@ class RolloutTraceStore:
             or not (last.get("reasoning_content") or last.get("reasoning"))
         ):
             raise ValueError("Parent must be a matching truncated reasoning turn")
+        edges = []
         segments = []
         node = terminal
         while node.parent is not None:
             if not isinstance(node.value, TokenizedSegment) or node.value.image_data:
                 raise ValueError("Continuation requires a complete text path")
+            # 共享停止符已从输入增量去重，续写挂接必须沿原树边取键，不能拼接 segment.text。
+            edges.append(next(edge for edge, child in node.parent.children.items() if child is node))
             segments.append(node.value)
             node = node.parent
         segments.reverse()
         return (
-            "".join(seg.text for seg in segments),
+            "".join(reversed(edges)),
             [t for seg in segments for t in seg.token_ids],
             all(seg.expert_key is not None for seg in segments),
         )
