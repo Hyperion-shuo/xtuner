@@ -65,6 +65,7 @@ _SESSION_SERVER_ONLY_KEYS = {"session_id", "_xt_request_id", "_xt_model_step"}
 class _MultimodalSelection:
     """Request-local receipt. Never sent to the inference backend."""
 
+    has_images: bool = False
     text_history_key: str | None = None
 
 
@@ -105,46 +106,88 @@ def _is_error_payload(payload: dict) -> bool:
     return payload.get("error") is not None or payload.get("type") == "error" or payload.get("object") == "error"
 
 
-def _is_lmdeploy_context_rejection(status: int, body: bytes, fmt: str = FMT_OPENAI) -> bool:
-    """Recognize the pinned LMDeploy's input check before engine generation.
+_CONTEXT_LENGTH_REJECTION_RE = re.compile(
+    r"Input length \(([0-9]{1,20})\) must be smaller than the model context length \(([0-9]{1,20})\)\."
+)
+_PREPROCESS_FAILED_400_RE = re.compile(r"Request preprocessing failed(?:\.|: [^\r\n]+)")
+_PRE_GENERATION_MEDIA_PATTERNS = tuple(
+    re.compile(pattern, re.IGNORECASE)
+    for pattern in (
+        r"absolute aspect ratio must be smaller than\s+[0-9]+(?:,\s*got\s+(?:[0-9.eE+-]+|inf))?\.?",
+        r"height:\s*[0-9]+\s+(?:and|or)\s+width:\s*[0-9]+\s+must be larger than factor:\s*[0-9]+\.?",
+        r"max_pixels=[0-9]+\s+is too small[^\r\n]*",
+        r"cannot identify image file(?:\s+[^\r\n]+)?",
+        r"image file is truncated(?:\s*\([0-9]+\s+bytes not processed\))?\.?",
+        r"(?:image|video) placeholder count\b[^\r\n]*does not match[^\r\n]*",
+    )
+)
+# Unpatched LMDeploy HTTP 500s require an exact known exception type prefix and a single-line diagnostic;
+# generic 500s (e.g. OOM, "Internal Server Error", custom engine errors, multi-line tracebacks) stay unsafe.
+_PREPROCESS_EXCEPTION_RE = re.compile(r"(?:ValueError|(?:PIL\.)?UnidentifiedImageError|OSError):\s*([^\r\n]+)")
+_GENERATION_EVIDENCE_KEYS = (
+    "choices",
+    "stop_reason",
+    "content",
+    "output_ids",
+    "output_token_logprobs",
+    "routed_experts",
+    "finish_reason",
+)
 
-    A finished HTTP error alone does not prove that backend execution ended. LMDeploy bc2c8da's AsyncEngine rejects
-    input_len >= session_len before submitting generation. Its OpenAI response has no stable machine error code, so
-    match that specific payload conservatively; unknown errors stay unsafe.
+
+def _is_lmdeploy_pre_generation_rejection(
+    status: int,
+    body: bytes,
+    fmt: str = FMT_OPENAI,
+    *,
+    is_multimodal: bool = False,
+) -> bool:
+    """Recognize LMDeploy errors proven to happen before engine generation
+    starts.
+
+    Covers HTTP 400 context-length rejections for all requests, and HTTP 400 / unpatched HTTP 500 image/media processor
+    failures for multimodal requests only; unknown errors, multi-line diagnostics, and responses carrying generation
+    fields remain fail-closed.
     """
-    if status != HTTPStatus.BAD_REQUEST:
+    if status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR):
+        return False
+    is_500 = status == HTTPStatus.INTERNAL_SERVER_ERROR
+    if is_500 and not is_multimodal:
         return False
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError):
-        return False
-    if not isinstance(payload, dict):
-        return False
-    if "choices" in payload:
-        return False
-    if fmt == FMT_ANTHROPIC:
-        error = payload.get("error")
-        if (
-            payload.get("type") != "error"
-            or not isinstance(error, dict)
-            or error.get("type") != "invalid_request_error"
-        ):
-            return False
-        message = error.get("message")
+        message = body.decode("utf-8", errors="replace").strip() if is_500 else None
     else:
-        expected = {"object": "error", "type": "invalid_request_error", "code": 400}
-        if any(payload.get(key) != value for key, value in expected.items()):
+        if not isinstance(payload, dict) or any(key in payload for key in _GENERATION_EVIDENCE_KEYS):
             return False
-        message = payload.get("message")
-    if not isinstance(message, str):
+        if fmt == FMT_ANTHROPIC:
+            expected_type = "api_error" if is_500 else "invalid_request_error"
+            error = payload.get("error")
+            if payload.get("type") != "error" or not isinstance(error, dict) or error.get("type") != expected_type:
+                return False
+            if any(key in error for key in _GENERATION_EVIDENCE_KEYS):
+                return False
+            message = error.get("message")
+        else:
+            expected_type = "server_error" if is_500 else "invalid_request_error"
+            if any(payload.get(k) != v for k, v in (("object", "error"), ("type", expected_type), ("code", status))):
+                return False
+            message = payload.get("message")
+    if not isinstance(message, str) or not message or "\n" in message or "\r" in message:
         return False
-    match = re.fullmatch(
-        r"Input length \(([0-9]{1,20})\) must be smaller than the model context length \(([0-9]{1,20})\)\.",
-        message,
+    if is_500:
+        exc_match = _PREPROCESS_EXCEPTION_RE.fullmatch(message)
+        return exc_match is not None and any(
+            pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
+        )
+    if (match := _CONTEXT_LENGTH_REJECTION_RE.fullmatch(message)) is not None:
+        return int(match[1]) >= int(match[2]) > 0
+    if not is_multimodal:
+        return False
+    return _PREPROCESS_FAILED_400_RE.fullmatch(message) is not None or any(
+        pattern.fullmatch(message) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
     )
-    if match is None:
-        return False
-    return int(match[1]) >= int(match[2]) > 0
 
 
 COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
@@ -650,6 +693,9 @@ class SessionServer:
 
         images = collect_image_data(openai_messages)
         if images:
+            # 此处已展开工具结果中的图片，复用前缀后即使 messages 被清空也能确认本次请求带图。
+            if selection is not None:
+                selection.has_images = True
             # Streaming multimodal turns are safe to forward: the body below
             # forces the token-in-token-out extensions, and the SSE aggregator
             # recovers prompt_token_ids (``message_start``) together with
@@ -1652,9 +1698,10 @@ class SessionServer:
             # successful non-error object or None (non-2xx / error payload); entry and parsing guarantees cover the
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
             complete = _extract_turn_finish_reason(response_data, fmt) is not None
-            # A known pre-generation rejection is a safely ended failed attempt, not a successful trace and not an
-            # ambiguous in-flight request.
-            rejected_before_generation = _is_lmdeploy_context_rejection(upstream_status, raw_response, fmt)
+            # 只有明确的生成前拒绝才允许释放失败请求的租约，保留原始错误且不提交 trace。
+            rejected_before_generation = not complete and _is_lmdeploy_pre_generation_rejection(
+                upstream_status, raw_response, fmt, is_multimodal=selection.has_images
+            )
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
             backend_ended = complete or rejected_before_generation
             metrics = current_model_request()

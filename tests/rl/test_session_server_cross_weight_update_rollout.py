@@ -96,6 +96,16 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         payload.update(overrides)
         return payload
 
+    def _image_payload(self, session_id: str, *, anthropic: bool = False) -> dict:
+        # 模拟 Claude Code 的 Read 读到无法识别的图片，base64 解码后为 "not an image"。
+        data = "bm90IGFuIGltYWdl"
+        if anthropic:
+            source = {"type": "base64", "media_type": "image/png", "data": data}
+            block = {"type": "tool_result", "tool_use_id": "read-1", "content": [{"type": "image", "source": source}]}
+        else:
+            block = {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}}
+        return self._payload(session_id=session_id, messages=[{"role": "user", "content": [block]}])
+
     async def test_session_budget_survives_publication_and_stops_before_forward(self):
         gate = RequestGate(wait_timeout=2, session_max_generated_tokens=5)
         self.session_server.request_gate = gate
@@ -191,6 +201,101 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.assertEqual(gate.snapshot()["failures"], {})
         await gate.seal(2)
         await gate.drain(timeout=1)
+
+    async def test_image_preprocessing_failure_allows_next_session_and_weight_update(self):
+        gate = RequestGate(wait_timeout=2, session_max_generated_tokens=104 * 1024)
+        self.session_server.request_gate = gate
+        message = "Request preprocessing failed."
+        cases = [
+            ("/v1/messages", 400, {"type": "error", "error": {"type": "invalid_request_error", "message": message}}),
+            (
+                "/v1/chat/completions",
+                400,
+                {"object": "error", "type": "invalid_request_error", "code": 400, "message": message},
+            ),
+            (
+                "/v1/chat/completions",
+                500,
+                "PIL.UnidentifiedImageError: cannot identify image file <_io.BytesIO object>",
+            ),
+        ]
+        for idx, (path, status, body) in enumerate(cases):
+            with self.subTest(path=path, status=status):
+                sid = f"bad-image-{idx}"
+                self.upstream_response = (
+                    web.json_response(body, status=status)
+                    if isinstance(body, dict)
+                    else web.Response(text=body, status=status)
+                )
+                payload = self._image_payload(sid, anthropic=path == "/v1/messages")
+                response = await self.proxy_client.post(path, json=payload)
+                self.assertEqual(response.status, status)
+                self.assertEqual(await response.read(), self.upstream_response.body)
+                self.on_response.assert_not_awaited()
+                await gate.finish_agent_session(sid, 1)
+                self.assertEqual(gate.snapshot()["failures"], {})
+                self.assertEqual(gate.snapshot()["active"], [])
+
+        reply = json.loads(_chat_response().body)
+        reply["choices"][0]["output_ids"] = [1]
+        self.upstream_response = web.json_response(reply)
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=self._payload(session_id="healthy"))
+        self.assertEqual(healthy.status, 200)
+        self.on_response.assert_awaited_once()
+        await gate.finish_agent_session("healthy", 1)
+        await self._publish(model_step=1)
+
+    async def test_image_rejection_after_prefix_reuse_preserves_session_budget(self):
+        self.session_server.request_gate = RequestGate(wait_timeout=2, session_max_generated_tokens=5)
+        self.session_server.multimodal_trace_image_token_id = 101
+        self.session_server.store.find_multimodal_text_prefix = SimpleNamespace(
+            remote=AsyncMock(return_value=("rendered ", [10, 11], 0, ""))
+        )
+        self.upstream_response = web.json_response(
+            {"type": "error", "error": {"type": "invalid_request_error", "message": "Request preprocessing failed."}},
+            status=400,
+        )
+        response = await self.proxy_client.post("/v1/messages", json=self._image_payload("session-0", anthropic=True))
+        self.assertEqual(response.status, 400)
+        forwarded = json.loads(self.upstream_calls[-1]["body"])
+        self.assertEqual(forwarded["messages"], [])
+        self.assertEqual(len(forwarded["image_data"]), 1)
+        self.on_response.assert_not_awaited()
+
+        # 同一会话换权后移除坏图，仍可使用此前的全部剩余预算。
+        await self._publish(model_step=1)
+        reply = json.loads(_chat_response().body)
+        reply["choices"][0]["output_ids"] = [1]
+        self.upstream_response = web.json_response(reply)
+        healthy = await self.proxy_client.post("/v1/chat/completions", json=self._payload())
+        self.assertEqual(healthy.status, 200)
+        self.assertEqual(json.loads(self.upstream_calls[-1]["body"])["max_tokens"], 5)
+        self.on_response.assert_awaited_once()
+
+    async def test_uncertain_image_errors_still_block_weight_update(self):
+        bad_request = {"object": "error", "type": "invalid_request_error", "code": 400}
+        rejected = {**bad_request, "message": "Request preprocessing failed."}
+        image = self._image_payload("image")
+        cases = [
+            (self._payload(), rejected),
+            (image, {**bad_request, "message": "Unknown generation failure"}),
+            (image, {**rejected, "output_ids": [42]}),
+            (image, {**rejected, "message": "Request preprocessing failed: image\nInternal error"}),
+            (image, {"object": "error", "type": "server_error", "code": 500, "message": "CUDA out of memory"}),
+        ]
+        for payload, body in cases:
+            with self.subTest(sid=payload["session_id"], body=body):
+                gate = RequestGate(wait_timeout=2)
+                self.session_server.request_gate = gate
+                self.upstream_response = web.json_response(body, status=body["code"])
+                response = await self.proxy_client.post("/v1/chat/completions", json=payload)
+                self.assertEqual(response.status, body["code"])
+                self.on_response.assert_not_awaited()
+                with self.assertRaisesRegex(RuntimeError, "MODEL_UNSETTLED"):
+                    await gate.finish_agent_session(payload["session_id"], 1)
+                await gate.seal(1)
+                with self.assertRaisesRegex(RuntimeError, "Unsettled requests"):
+                    await gate.drain(timeout=1)
 
     async def test_cross_weight_update_rollout_rejects_untraced_or_streaming_generation(self):
         await self._publish()
