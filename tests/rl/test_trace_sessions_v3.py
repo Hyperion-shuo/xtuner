@@ -2,9 +2,10 @@
 
 - TestAssistantContinuation
   - test_continuation 验证准备结果复用与回退时的父请求匹配、工具参数、真实输入、掩码和跨版本轨迹。
-  - test_shared_stop_continuation 验证单 Actor 和分片模式下工具停止符去重后续写仍挂在截断父轮下。
+  - test_shared_stop_continuation 验证停止符去重后的续写前缀和两条分支打包后的监督位置。
 """
 
+from types import SimpleNamespace
 from uuid import uuid4
 
 import numpy as np
@@ -477,6 +478,12 @@ class TestAssistantContinuation:
     @pytest.mark.parametrize("store", [1, 4], indirect=True)
     def test_shared_stop_continuation(self, store) -> None:
         # 工具停止符已由模型生成，下一轮只编码回执，但树边仍保留模板的换行和停止符。
+        from xtuner.v1.data_proto.rl_data import RolloutState
+        from xtuner.v1.rl.agent_loop.trial_agent_loop.trial_agent_loop import materialize_training_segments
+        from xtuner.v1.rl.distillation import DistillationTrainerAdapter
+        from xtuner.v1.rl.trainer.pack import RankPlan
+        from xtuner.v1.rl.trainer.train_batch import TrainBatch
+
         stop = "<|observation|>"
         history = [{"role": "assistant", "content": "call"}, {"role": "tool", "content": "result"}]
         call = segment("call", [2, 154829], "tool", 0, assistant=True)
@@ -501,6 +508,37 @@ class TestAssistantContinuation:
         assert trace["request_ids"] == ["tool", "parent", "child"]
         assert trace["input_ids"] == ids + [6, 7]
         assert trace["labels"] == [-100, 2, 154829, -100, 4, 5, -100, 7]
+
+        # 两次续写使用相同提示，保留两条完整前缀，仅首个导出段监督共同祖先。
+        branch = segment("\x00other:suffix/", [6], "other", 1)
+        answer = segment("output/", [8], "other", 1, assistant=True)
+        write_turn(store, "s", key, [branch, answer], [*history, {"role": "assistant", "content": "other"}])
+        traces, stats = ray.get(
+            store.export_session.remote("s", ["tool", "parent", "child", "other"], return_stats=True)
+        )
+        assert stats["observed_generated_tokens"] == stats["supervised_tokens"] == 6
+        assert [t["input_ids"] for t in traces] == [ids + [6, 7], ids + [6, 8]]
+
+        source = RolloutState(session_id=7, rollout_id=0, group_id=1, message=[])
+        parts = materialize_training_segments(source, traces, score=1.0, terminal="Complete", pack=16)
+        assert isinstance(parts, list)
+        batch = TrainBatch(
+            parts,
+            RankPlan(global_indices=(0, 1), steps=(((0, 1),),)),
+            dict(rollout_idx=2, use_3d_position_ids=False, pack_loss_keys=[], has_routed_experts=False),
+            DistillationTrainerAdapter(None),
+            pack_max_length=16,
+            model_cfg=SimpleNamespace(n_routed_experts=0),
+            teacher_loss_keys=[],
+            distillation_config=None,
+        )
+        batch.set_advantages([1.0, 1.0])
+        pack = batch.materialize((0, 1)).full_data
+        # 每段独立预测下一 token。回执和提示无监督，提示末位预测首个真实回复。尾部填充两位。
+        assert pack["seq_ctx"].input_ids.tolist() == [(ids + [6]) * 2 + [0, 0]]
+        expected = [2, 154829, -100, 4, 5, -100, 7] + [-100] * 6 + [8, -100, -100]
+        assert pack["shifted_labels"].tolist() == [expected]
+        assert pack["advantages"].tolist() == [[float(label != -100) for label in expected]]
 
     @pytest.mark.parametrize("finish,output", [("stop", [11, 12]), ("length", [13]), ("stop", [])])
     @pytest.mark.parametrize("prepared", [False, True])
@@ -601,6 +639,18 @@ class TestAssistantContinuation:
                     )
                 ]
             }
+            # 即使长度相同，父轮最后一个采样 token 改变也必须在写入前拒绝。
+            changed = request["input_ids"].copy()
+            changed[7] += 1
+            with pytest.raises(ValueError, match="Continuation input changed"):
+                await server.on_response(
+                    reply,
+                    FMT_OPENAI,
+                    body,
+                    lease=RequestLease("bad", "s", 1, 4),
+                    forwarded_input_ids=changed,
+                    routed_experts_start_len=7,
+                )
             await server.on_response(
                 reply,
                 FMT_OPENAI,

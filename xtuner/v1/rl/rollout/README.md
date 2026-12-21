@@ -15,6 +15,8 @@
 
 显式续写 `xt_continuation` 在准备与提交时分别用 `continuation_path` 核对父请求，再用 `commit_turn` 写入。模板渲染只规范化消息副本，父轮比对仍使用原始工具参数和空内容。若上一轮已生成 `<|observation|>`，下一轮输入增量会跳过重复停止符及其前导换行，Trie 的原始边仍保留模板文本。续写沿原始边还原父路径，推理继续使用已提交的 token IDs。
 
+多条续写分支都保留完整的父轮前缀。默认 `mask_truncated_turns=False` 时，共享的父轮生成 token 只监督一次。工具回执和强制收尾提示的标签均为 `-100`。训练打包时每段独立做下一 token 位移，收尾提示的最后一位负责预测该分支的首个生成 token。
+
 含图片的请求保留图文路径。原始 `search` 和训练导出 `export_session` 接口不变。训练日志 `train_rollout_*.jsonl` 的 `agent.request_ids` 记录当前分段的请求路径，缺少来源时为 `null`。
 
 回归见 `tests/rl/test_trace_sessions_v3.py::TestAssistantContinuation`、`tests/rl/test_trace_store.py::TestTextPrefix`、`tests/rl/test_session_server_trace.py` 和 `tests/rl/test_session_server_multimodal.py::TestMultimodalTITO`。
