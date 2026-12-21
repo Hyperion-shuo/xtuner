@@ -11,7 +11,9 @@ Bad Tests:
 
 import asyncio
 import json
+import tempfile
 import unittest
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock, patch
 
@@ -202,6 +204,49 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         await gate.seal(2)
         await gate.drain(timeout=1)
 
+    async def test_invalid_tool_history_only_rejects_one_request(self):
+        gate = RequestGate(wait_timeout=2, session_max_generated_tokens=5)
+        self.session_server.request_gate = gate
+        journal = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.session_server.observation_dir = str(journal)
+        url = "/v1/chat/completions"
+        payload = self._image_payload("native")
+        function = {"name": "run_python", "arguments": '{"code": "print(1)}'}
+        payload["messages"].extend(
+            [
+                {"role": "assistant", "tool_calls": [{"type": "function", "id": "t1", "function": function}]},
+                {"role": "tool", "tool_call_id": "t1", "content": ""},
+            ]
+        )
+        error = {
+            "object": "error",
+            "type": "invalid_request_error",
+            "code": 400,
+            "param": None,
+            "message": "Tool call arguments contain invalid JSON at position 9 (line 1, column 10)",
+        }
+        self.upstream_response = web.json_response(error, status=400)
+        rejected = await self.proxy_client.post(url, json=payload)
+        self.assertEqual(rejected.status, 400)
+        self.assertEqual(await rejected.json(), error)
+        self.on_response.assert_not_awaited()
+        self.assertEqual(gate.snapshot()["failures"], {})
+        events = [json.loads(line) for file in journal.glob("*.jsonl") for line in file.read_text().splitlines()]
+        data = next(event["data"] for event in events if event["event"] == "model_request")
+        self.assertEqual(data["pre_generation_rejection"], "invalid_tool_arguments")
+        self.assertTrue(data["backend_ended"])
+        self.assertFalse(data["trace_committed"])
+
+        await self._publish(model_step=1)
+        reply = json.loads(_chat_response().body)
+        reply["choices"][0]["output_ids"] = [1]
+        self.upstream_response = web.json_response(reply)
+        healthy = await self.proxy_client.post(url, json=self._payload(session_id="native"))
+        self.assertEqual(healthy.status, 200)
+        self.assertEqual(json.loads(self.upstream_calls[-1]["body"])["max_tokens"], 5)
+        self.on_response.assert_awaited_once()
+        await gate.finish_agent_session("native", 1)
+
     async def test_image_preprocessing_failure_allows_next_session_and_weight_update(self):
         gate = RequestGate(wait_timeout=2, session_max_generated_tokens=104 * 1024)
         self.session_server.request_gate = gate
@@ -272,12 +317,18 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.assertEqual(json.loads(self.upstream_calls[-1]["body"])["max_tokens"], 5)
         self.on_response.assert_awaited_once()
 
-    async def test_uncertain_image_errors_still_block_weight_update(self):
+    async def test_uncertain_errors_still_block_weight_update(self):
         bad_request = {"object": "error", "type": "invalid_request_error", "code": 400}
         rejected = {**bad_request, "message": "Request preprocessing failed."}
+        tool_error = "Tool call arguments contain invalid JSON at position 9 (line 1, column 10)"
         image = self._image_payload("image")
         cases = [
             (self._payload(), rejected),
+            (image, {**bad_request, "message": "Failed to parse output: " + tool_error}),
+            (image, {**bad_request, "message": tool_error, "choices": []}),
+            (image, {**bad_request, "message": tool_error, "usage": {"completion_tokens": 1}}),
+            (image, {**bad_request, "message": tool_error + "\nInternal error"}),
+            (image, {"object": "error", "type": "server_error", "code": 500, "message": tool_error}),
             (image, {**bad_request, "message": "Unknown generation failure"}),
             (image, {**rejected, "output_ids": [42]}),
             (image, {**rejected, "message": "Request preprocessing failed: image\nInternal error"}),

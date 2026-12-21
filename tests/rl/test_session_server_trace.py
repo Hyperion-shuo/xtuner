@@ -16,6 +16,14 @@ from xtuner.v1.rl.rollout.session_server import SessionServer
 from xtuner.v1.rl.rollout.trace_store import Trie
 
 
+def _text_store(trie: Trie):
+    """Use real prefix lookups and replace only the Ray transport."""
+    return SimpleNamespace(
+        search_text=SimpleNamespace(remote=AsyncMock(side_effect=lambda sid, key, mode: trie.search_text(key, mode))),
+        insert=SimpleNamespace(remote=AsyncMock(side_effect=lambda sid, key, value: trie.insert(key, value))),
+    )
+
+
 class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
     async def test_raw_anthropic_tokens_keep_output_tool_schema(self):
         server = SessionServer.__new__(SessionServer)
@@ -24,7 +32,7 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         server.tokenizer.encode.return_value = [11, 12, 13]
         server.stop_word = "<eos>"
         server.enable_return_routed_experts = True
-        server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        server.store = _text_store(Trie())
         request = {
             "model": "test-model",
             "session_id": "tools-session",
@@ -50,7 +58,7 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
         server.tokenizer.encode.return_value = [11, 12, 13]
         server.stop_word = "<eos>"
         server.enable_return_routed_experts = True
-        server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+        server.store = _text_store(Trie())
         request = {
             "model": "test-model",
             "session_id": "output-config-session",
@@ -80,7 +88,7 @@ class TestSessionServerTraceHandling(unittest.IsolatedAsyncioTestCase):
             server.tokenizer.encode.return_value = [11, 12]
             server.stop_word = "<eos>"
             server.enable_return_routed_experts = enabled
-            server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("", []))))
+            server.store = _text_store(Trie())
             for trace_enabled in (True, False):
                 with self.subTest(enabled=enabled, trace_enabled=trace_enabled):
                     forwarded = await server.on_request(
@@ -488,14 +496,7 @@ class TestAnthropicToolTrace(unittest.IsolatedAsyncioTestCase):
                 server.tokenizer = tokenizer
                 server.stop_word = "<eos>"
                 server.enable_return_routed_experts = False
-                server.store = SimpleNamespace(
-                    search=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, **kwargs: trie.search(key, **kwargs))
-                    ),
-                    insert=SimpleNamespace(
-                        remote=AsyncMock(side_effect=lambda session_id, key, value: trie.insert(key, value))
-                    ),
-                )
+                server.store = _text_store(trie)
                 response = SessionServer._parse_anthropic_stream(self._events(parts, name))
                 await server.on_response(response, session_server_module.FMT_ANTHROPIC, request)
 
@@ -559,16 +560,9 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                 "prefixdelta" if kw["add_generation_prompt"] else "prefixdeltaresponse<eos>"
             )
             server.tokenizer.encode.return_value = [14, 15]
-            node = SimpleNamespace(value=TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key="old-ref"))
-            inserted = []
-
-            async def insert(*args, **kwargs):
-                inserted.append(kwargs["value"])
-
-            server.store = SimpleNamespace(
-                search=SimpleNamespace(remote=AsyncMock(return_value=("prefix", [node]))),
-                insert=SimpleNamespace(remote=insert),
-            )
+            trie = Trie()
+            trie.insert("prefix", TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key="old-ref"))
+            server.store = _text_store(trie)
             request = {
                 "session_id": "session",
                 "messages": [{"role": "user", "content": "hello"}],
@@ -598,7 +592,7 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                     routed_experts_start_len=start,
                     lease=SimpleNamespace(request_id="request-1", model_step=3) if leased else None,
                 )
-            return inserted
+            return [call.kwargs["value"] for call in server.store.insert.remote.await_args_list]
 
         for leased in (False, True):
             with self.subTest(leased=leased):
@@ -622,8 +616,9 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             server.tokenizer = Mock()
             server.tokenizer.apply_chat_template.return_value = "prefixdelta"
             server.tokenizer.encode.return_value = [14]
-            node = SimpleNamespace(value=TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key=expert))
-            server.store = SimpleNamespace(search=SimpleNamespace(remote=AsyncMock(return_value=("prefix", [node]))))
+            trie = Trie()
+            trie.insert("prefix", TokenizedSegment(text="prefix", token_ids=[11, 12, 13], expert_key=expert))
+            server.store = _text_store(trie)
             payload = await server.on_request({"session_id": "s", "messages": []}, session_server_module.FMT_OPENAI)
             self.assertNotIn("routed_experts_start_len", payload)
 

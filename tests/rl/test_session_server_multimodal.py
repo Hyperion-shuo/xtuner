@@ -78,6 +78,9 @@ class ImageProcessor:
 
 def test_request_keeps_images_and_strips_incompatible_offsets():
     obj = server()
+    # Warm the one-time tool ordering probe before checking that the image request bypasses text rendering.
+    assert not obj._reorders_parallel_tool_results
+    obj.tokenizer.apply_chat_template.reset_mock()
     original = {**request([image_uri()]), "input_ids": [7], "routed_experts_start_len": 100}
     forwarded = asyncio.run(obj.on_request(original, FMT_OPENAI))
     assert forwarded["messages"] == original["messages"]

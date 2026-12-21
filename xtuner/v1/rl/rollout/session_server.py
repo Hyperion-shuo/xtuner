@@ -109,6 +109,9 @@ def _is_error_payload(payload: dict) -> bool:
 _CONTEXT_LENGTH_REJECTION_RE = re.compile(
     r"Input length \(([0-9]{1,20})\) must be smaller than the model context length \(([0-9]{1,20})\)\."
 )
+_TOOL_ARGUMENTS_REJECTION_RE = re.compile(
+    r"Tool call arguments contain invalid JSON(?: at position [0-9]+ \(line [1-9][0-9]*, column [1-9][0-9]*\))?"
+)
 _PREPROCESS_FAILED_400_RE = re.compile(r"Request preprocessing failed(?:\.|: [^\r\n]+)")
 _PRE_GENERATION_MEDIA_PATTERNS = tuple(
     re.compile(pattern, re.IGNORECASE)
@@ -135,59 +138,63 @@ _GENERATION_EVIDENCE_KEYS = (
 )
 
 
-def _is_lmdeploy_pre_generation_rejection(
+def _lmdeploy_pre_generation_rejection(
     status: int,
     body: bytes,
     fmt: str = FMT_OPENAI,
     *,
     is_multimodal: bool = False,
-) -> bool:
-    """Recognize LMDeploy errors proven to happen before engine generation
-    starts.
-
-    Covers HTTP 400 context-length rejections for all requests, and HTTP 400 / unpatched HTTP 500 image/media processor
-    failures for multimodal requests only; unknown errors, multi-line diagnostics, and responses carrying generation
-    fields remain fail-closed.
-    """
+) -> str | None:
+    """Return a log-safe reason only for known LMDeploy errors preceding generation."""
     if status not in (HTTPStatus.BAD_REQUEST, HTTPStatus.INTERNAL_SERVER_ERROR):
-        return False
+        return None
     is_500 = status == HTTPStatus.INTERNAL_SERVER_ERROR
     if is_500 and not is_multimodal:
-        return False
+        return None
     try:
         payload = json.loads(body)
     except (ValueError, UnicodeDecodeError):
         message = body.decode("utf-8", errors="replace").strip() if is_500 else None
     else:
         if not isinstance(payload, dict) or any(key in payload for key in _GENERATION_EVIDENCE_KEYS):
-            return False
+            return None
         if fmt == FMT_ANTHROPIC:
             expected_type = "api_error" if is_500 else "invalid_request_error"
             error = payload.get("error")
             if payload.get("type") != "error" or not isinstance(error, dict) or error.get("type") != expected_type:
-                return False
+                return None
             if any(key in error for key in _GENERATION_EVIDENCE_KEYS):
-                return False
+                return None
             message = error.get("message")
         else:
             expected_type = "server_error" if is_500 else "invalid_request_error"
             if any(payload.get(k) != v for k, v in (("object", "error"), ("type", expected_type), ("code", status))):
-                return False
+                return None
             message = payload.get("message")
+            # ChatRunner.prepare 在生成前解析历史工具参数。输出解析失败有不同前缀，不能放行。
+            if (
+                status == HTTPStatus.BAD_REQUEST
+                and fmt == FMT_OPENAI
+                and payload.keys() <= {"object", "type", "code", "message", "param"}
+                and isinstance(message, str)
+                and _TOOL_ARGUMENTS_REJECTION_RE.fullmatch(message)
+            ):
+                return "invalid_tool_arguments"
     if not isinstance(message, str) or not message or "\n" in message or "\r" in message:
-        return False
+        return None
     if is_500:
         exc_match = _PREPROCESS_EXCEPTION_RE.fullmatch(message)
-        return exc_match is not None and any(
-            pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-        )
+        if exc_match and any(pattern.fullmatch(exc_match[1]) for pattern in _PRE_GENERATION_MEDIA_PATTERNS):
+            return "media_preprocessing"
+        return None
     if (match := _CONTEXT_LENGTH_REJECTION_RE.fullmatch(message)) is not None:
-        return int(match[1]) >= int(match[2]) > 0
-    if not is_multimodal:
-        return False
-    return _PREPROCESS_FAILED_400_RE.fullmatch(message) is not None or any(
-        pattern.fullmatch(message) for pattern in _PRE_GENERATION_MEDIA_PATTERNS
-    )
+        return "context_length" if int(match[1]) >= int(match[2]) > 0 else None
+    if is_multimodal and (
+        _PREPROCESS_FAILED_400_RE.fullmatch(message)
+        or any(pattern.fullmatch(message) for pattern in _PRE_GENERATION_MEDIA_PATTERNS)
+    ):
+        return "media_preprocessing"
+    return None
 
 
 COMPLETE_TURN_FINISH_REASONS = {"stop", "length", "tool_calls"}
@@ -1699,15 +1706,21 @@ class SessionServer:
             # streaming, HTTP-status and error-payload checks that used to be repeated here.
             complete = _extract_turn_finish_reason(response_data, fmt) is not None
             # 只有明确的生成前拒绝才允许释放失败请求的租约，保留原始错误且不提交 trace。
-            rejected_before_generation = not complete and _is_lmdeploy_pre_generation_rejection(
-                upstream_status, raw_response, fmt, is_multimodal=selection.has_images
+            rejection = (
+                None
+                if complete
+                else _lmdeploy_pre_generation_rejection(
+                    upstream_status, raw_response, fmt, is_multimodal=selection.has_images
+                )
             )
             terminal = "trace_committed" if complete and not session_error_msg else "failed"
-            backend_ended = complete or rejected_before_generation
+            backend_ended = complete or rejection is not None
             metrics = current_model_request()
             if metrics is not None:
                 if lease.remaining_tokens is not None and terminal == "trace_committed":
                     metrics.data["session_remaining_tokens"] = lease.remaining_tokens
+                if rejection:
+                    metrics.data["pre_generation_rejection"] = rejection
                 metrics.data.update(
                     backend_ended=backend_ended,
                     trace_committed=terminal == "trace_committed",
@@ -1723,6 +1736,7 @@ class SessionServer:
             get_logger().info(
                 f"request_terminal id={lease.request_id} outcome={terminal} backend_ended={backend_ended} "
                 f"session={lease.session_id} version={lease.model_step}"
+                + (f" pre_generation_rejection={rejection}" if rejection else "")
             )
             get_logger().info(
                 f"request_timing id={lease.request_id} prepare_s={prepare_s:.6f} "
