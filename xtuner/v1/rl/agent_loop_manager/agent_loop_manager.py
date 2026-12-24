@@ -119,6 +119,8 @@ class AgentLoopManagerConfig(BaseModel):
             task's quota, rounded up. None preserves one extra group per task.
         flex_min_backfill_questions: Tasks with fewer prompts per epoch cannot
             fill other tasks' missing groups. Zero keeps backfill enabled for all tasks.
+        flex_require_final_coverage: Require every task to contribute at least
+            one group across the run before the final batch can be consumed.
 
     **Examples:**
 
@@ -142,6 +144,7 @@ class AgentLoopManagerConfig(BaseModel):
     tasks: list[TaskSpecConfig] | TaskSpecConfig
     flex_pending_extra_ratio: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     flex_min_backfill_questions: int = Field(default=0, ge=0)
+    flex_require_final_coverage: bool = True
 
     def build(
         self,
@@ -204,6 +207,7 @@ class AgentLoopManagerConfig(BaseModel):
             flex_window=FlexWindow(
                 pending_extra_ratio=self.flex_pending_extra_ratio,
                 no_backfill_tasks=no_backfill_tasks,
+                require_final_coverage=self.flex_require_final_coverage,
             ),
         )
 

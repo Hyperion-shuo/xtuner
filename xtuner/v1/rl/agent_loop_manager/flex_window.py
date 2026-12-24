@@ -67,9 +67,11 @@ class FlexWindow:
         *,
         pending_extra_ratio: float | None = None,
         no_backfill_tasks: frozenset[str] = frozenset(),
+        require_final_coverage: bool = True,
     ):
         self.pending_extra_ratio = pending_extra_ratio
         self.no_backfill_tasks = no_backfill_tasks
+        self.require_final_coverage = require_final_coverage
         self.step = 0
         self.target: dict[str, int] | None = dict(target) if target else None
         self.size: int = sum(self.target.values()) if self.target else SIZE
@@ -114,15 +116,21 @@ class FlexWindow:
                 or (used[name] == 0) != (missed[name] == step)
             ):
                 raise ValueError("Invalid domain counters")
-        if sum(used.values()) != step * self.size or (step == self.steps and not all(used.values())):
+        if sum(used.values()) != step * self.size or (
+            self.require_final_coverage and step == self.steps and not all(used.values())
+        ):
             raise ValueError("Invalid accumulated batch size or coverage")
         self.step, self.used, self.missed = step, dict(used), dict(missed)
 
     def allocate(self, ready: dict[str, int]) -> dict[str, int] | None:
         tgt = self.target or TARGET
         size = self.size
-        # The last batch must cover any domain still absent from the run.
-        if self.step == self.steps - 1 and any(not self.used[n] and not ready[n] for n in tgt):
+        # 关闭全程覆盖要求时，末步沿用普通补位规则，仍须凑齐整批。
+        if (
+            self.require_final_coverage
+            and self.step == self.steps - 1
+            and any(not self.used[n] and not ready[n] for n in tgt)
+        ):
             return None
         cap = {n: min(ready[n], self._batch_cap(n, q)) for n, q in tgt.items()}
         if sum(cap.values()) < size:

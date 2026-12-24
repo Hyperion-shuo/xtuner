@@ -238,8 +238,8 @@ class AsyncProduceStrategyConfig(ProduceStrategyConfig):
             ``N > 0`` waits until the expired pool contains at least ``N``
             groups before entering tail-batch mode.
         max_pending_tasks (int | None): Maximum number of concurrently pending
-            rollout groups in one produce_batch call. Defaults to None, which
-            keeps the existing unbounded scheduling behavior.
+            rollout groups for this task, including FlexWindow refills. Defaults
+            to None, which leaves the scheduler's limit unchanged.
         retain_live_tasks (bool): Build-time mode. True keeps live Agent tasks
             and claims completed groups across windows (cross-weight-update rollout); False
             owns and drains them per window. Defaults to False.
@@ -426,9 +426,9 @@ class AsyncProduceStrategy(ProduceStrategy):
         async def spawn():
             return create_task(ctx.produce_group(sample_expired=False, enable_partial_rollout=False))
 
-        while await self._pending_tasks.schedule_one(
-            max_pending=limit, should_abort=lambda: False, spawn_one=spawn
-        ):
+        if self.max_pending_tasks is not None:
+            limit = min(limit, self.max_pending_tasks)
+        while await self._pending_tasks.schedule_one(max_pending=limit, should_abort=lambda: False, spawn_one=spawn):
             pass
 
     async def produce_batch(self, ctx: ProduceContext) -> None:
