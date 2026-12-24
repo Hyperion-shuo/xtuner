@@ -1575,6 +1575,56 @@ async def run_named_trial(tmp_path, data, platform, *, strict=True, **config_opt
             return await cfg.build(ctx).run()
 
 
+@pytest.mark.parametrize("sub_path", ["", ".", "/all", "../a", "r/../s", "a\\b", "a//b"])
+def test_runtime_mount_must_select_a_project_subdirectory(sub_path):
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RuntimeMount
+
+    with pytest.raises(ValidationError):
+        RuntimeMount(sub_path=sub_path)
+
+
+@pytest.mark.parametrize("missing", [False, True])
+def test_only_agent_receives_checked_read_only_runtime(tmp_path, missing):
+    from named_sandbox_http_fixture import NamedSandboxPlatform
+
+    from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import RuntimeMount
+
+    checks = []
+
+    class Platform(NamedSandboxPlatform):
+        async def __call__(self, req):
+            if req.path.endswith("/command") and ".runtime-subpath" in (await req.json())["command"]:
+                checks.append(req.path)
+                if missing:
+                    return self.events({"type": "error", "error": {"evalue": 1}})
+            return await super().__call__(req)
+
+    platform = Platform()
+    mount = RuntimeMount(sub_path="runtimes/test-v1")
+    result = asyncio.run(run_named_trial(tmp_path, named_task(service_box="third"), platform, runtime_mount=mount))
+    assert len(checks) == 1 and "/box1/" in checks[0]
+    for i, payload in enumerate(platform.creates):
+        if i == 1:
+            assert "disableProjectDataMount" not in payload["extensions"]
+            assert payload["volumes"] == [
+                {
+                    "host": {"path": "@project"},
+                    "subPath": mount.sub_path,
+                    "mountPath": mount.mount_path,
+                    "readOnly": True,
+                }
+            ]
+        else:
+            assert "volumes" not in payload and payload["extensions"]["disableProjectDataMount"] == "true"
+    assert set(platform.files) == platform.deleted
+    assert not any(path.endswith(".tar") for path in platform.files["box1"])
+    if missing:
+        assert result.code == "RUNTIME_MOUNT_FAILED"
+        assert not platform.files["box1"] and len(platform.creates) == 2
+    else:
+        assert result.score == 1 and len(platform.creates) == 3
+
+
 @pytest.mark.parametrize(
     "shared,service_box,count",
     [(True, None, 1), (False, None, 2), (False, "solver", 2), (False, "judge", 2), (False, "third", 3)],

@@ -43,6 +43,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     NetworkPolicyInput,
     PreparedWorkspace,
     ResourceHandle,
+    RuntimeMount,
     SandboxConfig,
     WorkerCrashError,
 )
@@ -81,6 +82,7 @@ class _CreateEntry:
     image: str
     ports: tuple[int, ...]
     network_policy: NetworkPolicy | None
+    runtime_mount: RuntimeMount | None = None
     receipt: _Known | Literal["UNKNOWN", "REJECTED"] = "UNKNOWN"
     task: asyncio.Task[ResourceHandle | Failure] = field(init=False, repr=False)
     error_observed: bool = False
@@ -228,11 +230,17 @@ class SandboxRuntime:
         ports: Sequence[int] = (),
         resources: ResourceSpec | None = None,
         network_policy: NetworkPolicyInput | None = None,
+        runtime_mount: RuntimeMount | None = None,
     ) -> ResourceHandle | Failure:
         if self._close_task is not None:
             raise asyncio.CancelledError()
         if network_policy is not None and self.sandbox_cfg.backend != "opensandbox":
             raise ValueError("create-time network policy requires OpenSandbox")
+        if runtime_mount is not None:
+            if (self.sandbox_cfg.backend, self.sandbox_cfg.platform) != ("opensandbox", "dbox"):
+                raise ValueError("Runtime mounts require DBox OpenSandbox")
+            if self.harness.runtime_archive is not None or self.harness.runtime_dir != runtime_mount.mount_path:
+                raise ValueError("A mounted runtime requires a matching runtime_dir and runtime_archive=None")
         resolved = NetworkPolicy.resolve(network_policy, self.ctx.model.url) if network_policy is not None else None
         effective_res = resolve_resources(resources, self.default_resources)
         ports = tuple(sorted(set(ports)))
@@ -245,6 +253,7 @@ class SandboxRuntime:
                 image=image,
                 ports=ports,
                 network_policy=resolved,
+                runtime_mount=runtime_mount,
             )
             # Task's deferred start also bypasses an eager task factory: POST
             # cannot run before this complete entry is published, with no await.
@@ -255,11 +264,12 @@ class SandboxRuntime:
         entry = self._creates[name]
         if entry.release_task is not None or entry.confirmed_release is not None:
             raise ValueError(f"sandbox already released: {name}")
-        if (entry.image, entry.ports, entry.resources, entry.network_policy) != (
+        if (entry.image, entry.ports, entry.resources, entry.network_policy, entry.runtime_mount) != (
             image,
             ports,
             effective_res,
             resolved,
+            runtime_mount,
         ):
             raise ValueError(f"conflicting sandbox specification: {name}")
         task = entry.task
@@ -285,6 +295,8 @@ class SandboxRuntime:
                 "network_policy": entry.network_policy,
                 "on_status": lambda status: setattr(entry, "policy_http_status", status),
             }
+        if entry.runtime_mount is not None:
+            policy_args["runtime_mount"] = entry.runtime_mount
         created = await self.client.create(
             image=image,
             ports=ports,
@@ -336,7 +348,29 @@ class SandboxRuntime:
         handle = ResourceHandle(name=name, id=sid, url=url, token=entry.token)
         ready_budget = self.budgets.ready if self.budgets.ready is not None else self.budgets.attempt
         err = await self.client.wait_ready(handle, timeout=ready_budget)
-        return err if isinstance(err, Failure) else handle
+        if isinstance(err, Failure):
+            return err
+        if entry.runtime_mount is not None:
+            err = await self._check_runtime_mount(handle, entry.runtime_mount)
+            if isinstance(err, Failure):
+                return err
+        return handle
+
+    @observe_phase("runtime/check_mount", failure=Failure)
+    async def _check_runtime_mount(self, handle: ResourceHandle, mount: RuntimeMount) -> Failure | None:
+        # DBox 可能为不存在的子路径创建空目录。确认只读挂载和发布标记后才允许启动 Agent。
+        directory = shlex.quote(mount.mount_path)
+        check = (
+            f"""awk -v dir={directory} '$5 == dir && $6 ~ /^ro,/ {{ok=1}} END {{exit !ok}}' /proc/self/mountinfo && """
+            f'test "$(cat {directory}/.runtime-subpath)" = {shlex.quote(mount.sub_path)} && '
+            f"test -x {shlex.quote(self.harness.python)}"
+        )
+        out = await self.client.exec(handle, check, cwd="/", timeout=self.budgets.request)
+        if isinstance(out, Failure):
+            return out
+        if out.return_code:
+            return Failure("RUNTIME_MOUNT_FAILED", "setup", mount.sub_path)
+        return None
 
     async def release(self, name: str) -> Failure | None:
         entry = self._creates.get(name)

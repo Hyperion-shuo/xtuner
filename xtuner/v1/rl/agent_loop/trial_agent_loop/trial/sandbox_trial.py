@@ -27,6 +27,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     OptsT,
     PreparedWorkspace,
     ResourceHandle,
+    RuntimeMount,
     SandboxConfig,
     SandboxResourceInput,
     ServiceInput,
@@ -56,6 +57,7 @@ class SandboxTrialConfig(TrialConfig, Generic[OptsT]):
 
     sandbox: SandboxConfig
     harness: ma.HarnessSpec
+    runtime_mount: RuntimeMount | None = None
     decode_grade: GradeDecoder[OptsT] | None = None  # 走默认 run_task 时必填；子类覆写 run_task 时可省略
     max_turns: int | None = 300
     bridge_max_body_bytes: PositiveBytes = DEFAULT_MAX_REQUEST_BODY_BYTES
@@ -173,6 +175,11 @@ class SandboxTrial(Trial, Generic[OptsT]):
                 ports=tuple(s["port"] for s in self._spec.services if s["sandbox"] == name),
                 resources=box_resources,
                 network_policy=box.get("network_policy"),
+                **(
+                    {"runtime_mount": self.cfg.runtime_mount}
+                    if name == self._spec.run_agent["sandbox"] and self.cfg.runtime_mount is not None
+                    else {}
+                ),
             )
             if isinstance(handle, Failure):
                 return handle

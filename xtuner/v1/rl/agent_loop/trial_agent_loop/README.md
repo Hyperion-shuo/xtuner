@@ -160,6 +160,15 @@ Runtime 的重复或并发退出共享同一个关闭任务，每位等待者保
 
 模型结算 RPC 在独立的 Ray 并发组中执行，使用 `model_settlement` 预算，未指定时使用 `request`。仅本层确认的结算超时或已知待 offload 的会话返回单条 `MODEL_UNSETTLED`，不进入私有判分或训练。未确认的后端失败、独立清理异常和取消继续传播。此处不放宽全局换权屏障。
 
+### DBox 只读运行环境
+
+宿主配方可在 `SandboxTrialConfig` 设置 `runtime_mount=RuntimeMount(sub_path="runtimes/v1")`。
+仅 Agent 所在沙盒挂载当前项目的这个子目录，默认挂到 `/opt/mini-agent-runtime`。
+发布时在目录根写入 `.runtime-subpath`，内容为完整的项目相对子路径。挂载路径必须与
+`HarnessSpec.runtime_dir` 一致，且 `runtime_archive=None`。就绪后先核对只读标志、发布标记
+和 Python 可执行权限，失败时返回 `RUNTIME_MOUNT_FAILED` 并清理，不回退上传。
+独立服务和判分沙盒保持原有隔离。未配置挂载的实验仍可使用原来的归档投放方式。
+
 ## 维护接缝与验证
 
 | 模块                                                                      | 成功保证 / 预期失败                                                                                                                                         | 所有权、取消与公开测试                                                                                                                                                                                                                    |

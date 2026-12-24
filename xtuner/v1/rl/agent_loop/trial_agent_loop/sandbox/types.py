@@ -4,6 +4,7 @@ attempt."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import PurePosixPath
 from typing import Callable, Generic, Literal, Mapping, TypeAlias, TypeVar
 from urllib.parse import urlsplit
 
@@ -29,6 +30,30 @@ class ResourceHandle:
     id: str
     url: str = ""
     token: str = field(default="", repr=False)
+
+
+class RuntimeMount(BaseModel):
+    """Read-only DBox project subdirectory, selected by the host recipe only."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    sub_path: str
+    mount_path: str = "/opt/mini-agent-runtime"
+
+    @field_validator("sub_path", "mount_path")
+    @classmethod
+    def _validate_path(cls, value, info):
+        path = PurePosixPath(value)
+        if (
+            path.is_absolute() != (info.field_name == "mount_path")
+            or not path.name
+            or ".." in path.parts
+            or str(path) != value
+            or "\\" in value
+            or "\0" in value
+            or any(c.isspace() for c in value)
+        ):
+            raise ValueError(f"Invalid DBox runtime {info.field_name}")
+        return value
 
 
 class SandboxConfig(BaseModel):

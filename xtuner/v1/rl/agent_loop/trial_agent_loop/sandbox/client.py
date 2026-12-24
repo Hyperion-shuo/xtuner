@@ -21,6 +21,7 @@ from xtuner.v1.rl.agent_loop.trial_agent_loop.sandbox.types import (
     GatewayCluster,
     NetworkPolicy,
     ResourceHandle,
+    RuntimeMount,
     SandboxConfig,
 )
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import ResourceSpec
@@ -246,8 +247,27 @@ class OpenSandboxClient:
         timeout: float,
         network_policy: NetworkPolicy | None = None,
         on_status: Callable[[int], None] | None = None,
+        runtime_mount: RuntimeMount | None = None,
     ) -> tuple[str, str] | Failure:
         exposed: list[int] = sorted({18080, 44772, *ports})
+        extensions: JsonObject = {
+            "project": self.project,
+            "sandboxGroup": self.session_id,
+            "runtimeClassName": self.cfg.runtime_class_name,
+        }
+        storage: JsonObject = {}
+        if runtime_mount is None:
+            extensions["disableProjectDataMount"] = "true"
+        else:
+            # 显式 volumes 取代默认项目根挂载。只向 Agent 开放指定版本的只读目录。
+            storage["volumes"] = [
+                {
+                    "host": {"path": "@project"},
+                    "subPath": runtime_mount.sub_path,
+                    "mountPath": runtime_mount.mount_path,
+                    "readOnly": True,
+                }
+            ]
         resp = await self._req(
             "POST",
             "/v1/sandboxes",
@@ -260,12 +280,8 @@ class OpenSandboxClient:
                 "resourceRequests": _format_k8s_resources(resources),
                 "ports": [{"containerPort": p, "name": f"p{p}", "protocol": "tcp"} for p in exposed],
                 "env": {"EXECD_ACCESS_TOKEN": token},
-                "extensions": {
-                    "project": self.project,
-                    "sandboxGroup": self.session_id,
-                    "runtimeClassName": self.cfg.runtime_class_name,
-                    "disableProjectDataMount": "true",
-                },
+                "extensions": extensions,
+                **storage,
                 "metadata": {"purpose": "agent-rl-" + self.session_id, "operation_id": op_id},
             },
         )
