@@ -4,6 +4,7 @@ substituted."""
 import asyncio
 import json
 import socket
+import sys
 from contextlib import asynccontextmanager
 from typing import Any
 
@@ -105,6 +106,40 @@ def request(url, **limits):
         ),
         HarnessLimits(30, limits.get("request_seconds", 5)),
     )
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="Linux TCP keepalive timers")
+@pytest.mark.parametrize("protocol", ["chat", "anthropic"])
+def test_upstream_generation_uses_tcp_keepalive(protocol):
+    async def scenario():
+        sockets = []
+
+        async def inspect_connection(response):
+            sock = response.extensions["network_stream"].get_extra_info("socket")
+            sockets.append(
+                (
+                    sock.getsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL),
+                    sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT),
+                )
+            )
+
+        async def upstream(req):
+            assert (await req.json())["stream"] is False
+            if protocol == "anthropic":
+                return web.json_response({"id": "reply", "stop_reason": "end_turn"})
+            return web.json_response({"id": "reply", "choices": [{"finish_reason": "stop"}]})
+
+        app = web.Application()
+        app.router.add_post("/v1/messages" if protocol == "anthropic" else "/v1/chat/completions", upstream)
+        async with TestServer(app) as server, SessionBridge(request(str(server.make_url(""))), protocol) as bridge:
+            bridge.http.event_hooks["response"].append(inspect_connection)
+            await bridge.generate({"messages": []})
+            assert bridge.observed_request_ids == ["reply"]
+            assert sockets == [(1, 60, 15, 4)]
+
+    asyncio.run(scenario())
 
 
 @pytest.mark.parametrize("template", [{}, {"unsupported": True}])

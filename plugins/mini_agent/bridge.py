@@ -7,6 +7,7 @@ import json
 import re
 import secrets
 import socket
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from types import TracebackType
@@ -39,6 +40,18 @@ _CONTEXT_LIMIT = re.compile(
 
 _ANTHROPIC_PING_INTERVAL_SECONDS = 15
 _ANTHROPIC_PING = b'event: ping\ndata: {"type":"ping"}\n\n'
+
+# 换权时上游非流式请求可能静默超过 20 分钟，本地 SSE ping 只覆盖 Harness 到 Bridge。
+_UPSTREAM_SOCKET_OPTIONS = (
+    [
+        (socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 60),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 15),
+        (socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 4),
+    ]
+    if sys.platform == "linux"
+    else None
+)
 
 # Responses is converted to Chat before applying upstream wire capabilities.
 _SAMPLING_FIELDS = {
@@ -179,7 +192,10 @@ class SessionBridge:
         if req.model.api_key_file is not None:
             headers["Authorization"] = "Bearer " + Path(req.model.api_key_file).read_text().strip()
         self.http = httpx.AsyncClient(
-            base_url=req.model.url.rstrip("/").removesuffix("/v1"), headers=headers, trust_env=False
+            base_url=req.model.url.rstrip("/").removesuffix("/v1"),
+            headers=headers,
+            trust_env=False,
+            transport=httpx.AsyncHTTPTransport(trust_env=False, socket_options=_UPSTREAM_SOCKET_OPTIONS),
         )
         self.lock = asyncio.Lock()
         self.responses_history: dict[str, list[JsonObject]] = {}
