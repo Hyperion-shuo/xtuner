@@ -2,6 +2,8 @@
 
 Agent rollout 默认写进程独立的 JSONL，按 `(run_id, session_id)` 汇总原始成绩、执行终态、训练准入和资源清理。可按需开启 OpenTelemetry（OTel），从同一处阶段计时追踪父端 Attempt、Ray Trial 与模型请求。
 
+`trace_exported` 中的 `supervised_tokens` 和 `supervision_retention_ratio` 反映导出时的标签。按正优势处理单轮截断和重复工具调用时，优势尚未计算。这两项各自新增的忽略标签数见训练步指标 `response/truncated_turns/masked_tokens` 与 `response/repeated_tool_calls/masked_tokens`。
+
 JSONL 写入故障每个目录告警一次，OTel 诊断和后台导出错误每进程限频。阶段和 Attempt 在退出时恢复上下文，业务异常和取消继续传给原调用方。Job 退出码和已取回产物在到达时保存，worker 可选观测数据独立于评分。
 
 ```mermaid
@@ -82,6 +84,19 @@ HTTP 正常调用在 Trial 结束时汇总一次，错误即时持久化；尚�
 原生命令状态查询返回409/503时，客户端读取同一沙箱的控制面状态。只有明确`failed`才返回`SANDBOX_TERMINATED`并保留平台原因，停止恢复轮询且不再尝试中断已终止容器；资源仍须删除确认，模型会话仍须结算。Running或未知继续使用既有只读恢复预算，不重放命令，也不推断退出码0。原生命令等待期间每秒检查已启动服务的原命令；服务容器明确Failed同样结束Trial、停止主命令并执行原有结算/删除，临时503或未知状态不据此中止。HTTP 404/409/503本身不是Attempt失败：例如Ready期间暂时503、确认删除后的404都有各自上下文。
 
 作业已取回的结果文件保存到宿主`job-<id>.artifacts/`，`jobs/<id>/artifact_paths`关联原文件名。这样私有评分解析失败、组过滤和沙箱删除后仍能查原报告及其中的log_tail；不额外下载文件，也不改变评分。可选诊断文件写入失败只记入`artifact_errors`，不覆盖业务结果；`coverage/artifacts`分别统计有索引的作业、已保存文件和写入失败，旧日志缺索引不算写入失败。
+
+## TraceStore RPC 耗时
+
+`XTUNER_TRACE_STORE_TIMING=1` 启用，默认关闭。成功的前缀查询和提交写在 `model_request.data.trace_store` 中，导出写在 `phase_finished` 的 `data.phase=trace/export`、`data.attributes.trace_store` 中。每条记录含方法名、从 0 开始的分片编号和以下秒数。沿用原有请求及阶段事件，不增加 RPC，也不记录消息或 token 正文。
+
+| 字段 | 口径 |
+| --- | --- |
+| `rtt_s` | 调用端从提交 RPC 到收到结果的单调时钟耗时 |
+| `actor_s` | Actor 进入方法后到生成返回值的单调时钟耗时 |
+| `wait_transport_s` | 每次调用的 `max(rtt_s - actor_s, 0)`，包括等待、序列化、传输和事件循环调度 |
+| `dispatch_s` | 提交到 Actor 入口的墙钟差，包含发送和排队，跨机时钟偏差可使其为负 |
+
+比较各项耗时前先按方法和分片筛选。`wait_transport_s` 升高只能说明方法体以外的耗时增加，无法单独量出排队时间。失败和取消沿用原请求或阶段的错误记录，未返回的 RPC 不参与耗时分位数。
 
 ## 集成边界
 

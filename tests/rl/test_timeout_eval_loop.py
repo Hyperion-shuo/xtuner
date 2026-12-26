@@ -22,6 +22,7 @@ from xtuner.v1.data_proto.rl_data import Status, discard_rollout_state
 from xtuner.v1.rl.agent_loop.trial_agent_loop import TrialAgentLoopConfig
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import Budgets, Trial, TrialConfig, TrialResult
 from xtuner.v1.rl.observability import read_report
+from xtuner.v1.rl.trainer.controller import TrainingController
 
 
 pytestmark = pytest.mark.usefixtures("cpu_ray_and_tokenizer", "clear_observer")
@@ -114,6 +115,26 @@ def test_truncated_turns_only_unmasked_for_matching_trial_score(tmp_path):
             failed = await enabled.generate_sample(input_state(26, failure_code="VERIFIER_INCOMPLETE"))
             assert len(failed) == 1 and failed[0].status == Status.FAILED and failed[0].reward is None
             discard_rollout_state(failed[0])
+            assert not await get_store().list_sessions.remote()
+
+    asyncio.run(scenario())
+
+
+def test_truncated_turns_wait_for_group_advantage(tmp_path):
+    async def scenario():
+        async with services(tmp_path, truncate_left=True) as rig:
+            loop, _ = build(rig, mask_truncated_turns="positive_advantage")
+            for sid, score, advantage in [(31, -0.2, 0.1), (32, 0.8, -0.1), (33, 0.5, 0.0)]:
+                parts = await loop.generate_sample(input_state(sid, normal=True, score=score))
+                assert len(parts) == 2
+                assert sum(part.train_meta.supervised_tokens for part in parts) == 3
+                stats = TrainingController._apply_advantage_masks(parts, [advantage] * len(parts))
+                assert stats["truncated_turns/candidates"] == 1
+                assert stats["truncated_turns/masked_tokens"] == int(advantage > 0)
+                assert sum(part.train_meta.supervised_tokens for part in parts) == 3 - int(advantage > 0)
+                for part in parts:
+                    assert part.reward == {"score": score}
+                    discard_rollout_state(part)
             assert not await get_store().list_sessions.remote()
 
     asyncio.run(scenario())

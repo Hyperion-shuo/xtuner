@@ -219,22 +219,100 @@ class TrainingController:
                 counts[target] = counts.get(target, 0) + 1
         return {key: sums[key] / counts[key] for key in sums}
 
-    def _prepare_group_targets(self, prepared: _PreparedBatch, pack_plan: PackPlan) -> list[float]:
-        """Estimate group-scalar advantages and install them per DP rank.
+    @staticmethod
+    def _tool_protocol_scalars(rollout_items: Sequence[RolloutState]) -> dict[str, float]:
+        """Aggregate common-layer GLM tool protocol stats across rollout
+        items."""
+        audited_tokens = 0
+        student_error_tokens = 0
+        masked_error_tokens = 0
+        by_reason: dict[str, int] = {}
+        has_stats = False
+        for state in rollout_items:
+            stats = state.extra_fields.get("glm_tool_protocol_stats")
+            if stats is None:
+                continue
+            if not isinstance(stats, dict):
+                raise TypeError(f"Expected dict for glm_tool_protocol_stats, got {type(stats).__name__}")
+            has_stats = True
+            audited_tokens += int(stats["audited_tokens"])
+            student_error_tokens += int(stats["student_error_tokens"])
+            masked_error_tokens += int(stats["masked_error_tokens"])
+            for reason, count in stats["error_tokens_by_reason"].items():
+                by_reason[reason] = by_reason.get(reason, 0) + int(count)
+        if not has_stats:
+            return {}
+        scalars: dict[str, float] = {
+            "tool_protocol/audited_tokens": float(audited_tokens),
+            "tool_protocol/student_error_tokens": float(student_error_tokens),
+            "tool_protocol/student_error_ratio": student_error_tokens / audited_tokens if audited_tokens > 0 else 0.0,
+            "tool_protocol/masked_error_tokens": float(masked_error_tokens),
+            "tool_protocol/masked_error_ratio": masked_error_tokens / audited_tokens if audited_tokens > 0 else 0.0,
+        }
+        for reason, count in sorted(by_reason.items()):
+            scalars[f"tool_protocol/error_tokens/{reason}"] = float(count)
+        return scalars
 
-        Args:
-            prepared (_PreparedBatch): Output of ``_prepare_rollout_items``.
-            pack_plan (PackPlan): Controller-side packing plan.
+    @staticmethod
+    def _apply_advantage_masks(items: Sequence[RolloutState], advantages: Sequence[float] | None) -> dict[str, float]:
+        """Apply only the two opt-in span policies, preserving every previous label hole."""
+        if advantages is not None and len(advantages) != len(items):
+            raise ValueError("Expected one group advantage per training segment")
+        stats: dict[str, float] = {}
+        for index, state in enumerate(items):
+            truncated = state.extra_fields.get("truncated_turn_spans")
+            repeats = state.extra_fields.get("repeated_tool_calls")
+            if truncated is None and repeats is None:
+                continue
+            if advantages is None:
+                raise ValueError("Advantage masks require group-scalar advantages")
+            positive = advantages[index] > 0
+            if state.labels is None or state.response_ids is None or state.train_meta is None:
+                raise ValueError("Advantage masks require published training fields")
+            # 超长轮优先。命中同一 token 时不重复扣减，已被其他策略忽略的位置也不计入。
+            offset = len(state.labels) - len(state.response_ids)
+            policies = []
+            if truncated is not None:
+                policies.append(("truncated_turns", truncated, True))
+            if repeats is not None:
+                policies.append(("repeated_tool_calls", repeats["spans"], repeats["mode"] == "mask"))
+            for name, spans, enabled in policies:
+                count = 0
+                keep = None
+                for start, end in spans:
+                    if not max(1, offset) <= start < end <= len(state.labels):
+                        raise ValueError(f"Invalid {name} span: ({start}, {end})")
+                    if state.labels[start:end].count(-100) == end - start:
+                        continue
+                    count += 1
+                    if enabled and positive:
+                        if keep is None:
+                            keep = [True] * len(state.response_ids)
+                        keep[start - offset : end - offset] = [False] * (end - start)
+                before = state.train_meta.supervised_tokens
+                if keep is not None:
+                    state.apply_response_mask(keep)
+                masked = before - state.train_meta.supervised_tokens
+                for key, value in (
+                    ("candidates", count),
+                    ("positive_advantage", count if positive else 0),
+                    ("masked_tokens", masked),
+                ):
+                    tag = f"{name}/{key}"
+                    stats[tag] = stats.get(tag, 0.0) + value
+        return stats
 
-        Returns:
-            list[float]: One scalar advantage per rollout item in training order.
-        """
+    def _prepare_group_targets(self, prepared: _PreparedBatch) -> list[float]:
+        """Compute each group's advantages once, expanded to global segment order."""
         advantages: list[float] = []
         for group in prepared["reward_groups"]:
             advantages.extend(
                 self._compute_group_advantages(group["rewards"], group["representatives"], group["cluster_indices"])
             )
-        data_replicate_size = ray.get(self.workers[0].get_data_replicate_size.remote())  # type: ignore[attr-defined]
+        return advantages
+
+    def _install_group_targets(self, advantages: list[float], pack_plan: PackPlan, data_replicate_size: int) -> None:
+        """Install the same scalar advantages used by the controller-side label masks."""
         handles = []
         for worker_index, worker in enumerate(self.workers):
             rank = pack_plan.ranks[worker_index // data_replicate_size]
@@ -244,7 +322,6 @@ class TrainingController:
                 )
             )
         ray.get(handles, timeout=TRAIN_RAY_GET_TIMEOUT)
-        return advantages
 
     def _build_trainer_log_info(
         self,
@@ -351,6 +428,7 @@ class TrainingController:
             "prompt_len/min": prompt_len_t.min().item(),
             "prompt_len/max": prompt_len_t.max().item(),
         }
+        info_dict.update(self._tool_protocol_scalars(prepared["rollout_items"]))
         info_dict.update(self.distillation.reward_scalars(prepared["distillation_reward_observations"]))
         if tool_calls_list:
             tool_calls_t = torch.tensor(tool_calls_list, dtype=torch.float32)
@@ -649,7 +727,9 @@ class TrainingController:
 
         pack_plan = self._build_pack_plan(rollout_items, pack_max_length, worker_cfg, data_replicate_size)
 
-        sample_advantages: list[float] | None = None
+        # pack_plan 仅依赖序列长度。必须在 _loaded_batch 的 ray.put 之前更新标签和监督量。
+        sample_advantages = None if self._has_critic else self._prepare_group_targets(prepared)
+        mask_stats = self._apply_advantage_masks(rollout_items, sample_advantages)
         token_stats: TokenStats | None = None
         critic_log_infos: list[WorkerLogItem] | None = None
         with self._loaded_batch(rollout_items, pack_plan, prepared["batch_attr"], data_replicate_size):
@@ -665,7 +745,8 @@ class TrainingController:
                         timeout=TRAIN_RAY_GET_TIMEOUT,
                     )
             else:
-                sample_advantages = self._prepare_group_targets(prepared, pack_plan)
+                assert sample_advantages is not None
+                self._install_group_targets(sample_advantages, pack_plan, data_replicate_size)
 
             ray.get(
                 [worker.set_residency.remote("actor", "actor") for worker in self.workers],  # type: ignore[attr-defined]
@@ -688,6 +769,7 @@ class TrainingController:
             raw_rewards_count=raw_rewards_count,
             task_names=getattr(worker_cfg, "task_metric_names", ()),
         )
+        data_info.update(mask_stats)
         data_info.update(self._critic_log_scalars(critic_log_infos))
         data_info.update({f"time/{name}": value for name, value in timers.items()})
         return log_infos, data_info

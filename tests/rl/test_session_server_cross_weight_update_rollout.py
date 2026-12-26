@@ -22,7 +22,7 @@ from aiohttp.test_utils import TestClient, TestServer
 
 from xtuner.v1.rl.rollout.request_gate import RequestGate
 from xtuner.v1.rl.rollout.session_server import SessionServer
-from xtuner.v1.rl.rollout.trace_store import TextPrefix
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore
 
 
 def _chat_response(*, finish_reason: str = "stop", status: int = 200) -> web.Response:
@@ -65,8 +65,10 @@ class TestSessionServerCrossWeightUpdateRollout(unittest.IsolatedAsyncioTestCase
         self.session_server.tokenizer = Mock()
         self.session_server.tokenizer.apply_chat_template.return_value = "rendered prompt"
         self.session_server.tokenizer.encode.return_value = [101, 102]
+        store = RolloutTraceStore.__ray_metadata__.modified_class()
         self.session_server.store = SimpleNamespace(
-            search_text=SimpleNamespace(remote=AsyncMock(return_value=TextPrefix(0, 0, 0, False, [])))
+            search_text=SimpleNamespace(remote=AsyncMock(side_effect=store.search_text)),
+            timed_call=SimpleNamespace(remote=AsyncMock(side_effect=store.timed_call)),
         )
         self.session_server.request_gate = RequestGate(wait_timeout=5, initially_open=False)
         self.on_response = AsyncMock(return_value=None)

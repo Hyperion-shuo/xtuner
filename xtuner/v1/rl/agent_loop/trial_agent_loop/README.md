@@ -134,7 +134,7 @@ flowchart LR
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
-- 默认 `mask_truncated_turns=True` 将每个 `finish_reason="length"` 的回复标签设为 `-100`。可设 `unmask_truncated_turns_at_score=-1.0`，仅当 `TrialResult.score` 等于指定分数时保留这些标签。默认值 `None` 关闭此例外。超时补分不触发例外，回滚和共享前缀去重仍生效。
+- 默认 `mask_truncated_turns=True` 将每个 `finish_reason="length"` 的回复标签设为 `-100`。可设 `unmask_truncated_turns_at_score=-1.0`，仅当 `TrialResult.score` 等于指定分数时保留这些标签。默认值 `None` 关闭此例外。超时补分不触发例外，回滚和共享前缀去重仍生效。组内优势训练还可选择下文的 `"positive_advantage"`。
 - 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
 - EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
 - SessionServer 按请求模板构造真实 token，校验后写入本轮 delta/response；Trie 父指针保留真实路径。导出时 None 表示选择服务端已提交请求，空列表表示没有观测；显式观测必须覆盖路径上的全部请求来源，不能由节点 ID 补齐。正常观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
@@ -157,6 +157,14 @@ Runtime 的重复或并发退出共享同一个关闭任务，每位等待者保
 
 评测沿用每 SID 一条结果。
 
+## TraceStore 分片与写入
+
+在各节点启动 Ray 前设置 `XTUNER_TRACE_STORE_SHARDS`，默认值为 1。训练 driver 先创建具名 Actor，按存活 CPU 节点分散放置。每个 SID 由 `crc32(str(sid).encode("utf-8")) % N` 固定到一个分片，文本、图文、工具回执、整条导出和释放保持同一归属。批量释放在各分片并行执行，返回 ID 按输入去重并保序。只查找已有服务时，分片不齐会返回空句柄。显式配置与已启动服务的分片数不一致会报错。调整分片数需重新启动作业，运行中的 Trie 不跨分片迁移。
+
+带租约的纯文本请求只查一次 `search_text`。命中路径的 token 以 int32 字节流传输，SessionServer 在请求内保留模板和输入增量。模型返回后只渲染新增回复后的完整对话，`commit_turn` 在一个 Actor 调用内校验匹配字符数、前缀 token 数、增量 R3 的路由完整性以及两个目标键的写入冲突，再一起发布输入与回复。无准备记录时回查前缀。实际带图请求仍用后端回传的 token 和图片匹配规则。已 discard 的 SID 不接受晚到回写。
+
+验证入口包括 `tests/rl/test_trace_store.py`、`test_session_server_trace.py`、`test_session_server_multimodal.py` 和 `test_session_finish_integration.py`。计时字段见可观测性说明。
+
 ## 会话结算
 
 模型结算 RPC 在独立的 Ray 并发组中执行，使用 `model_settlement` 预算，未指定时使用 `request`。仅本层确认的结算超时或已知待 offload 的会话返回单条 `MODEL_UNSETTLED`，不进入私有判分或训练。未确认的后端失败、独立清理异常和取消继续传播。此处不放宽全局换权屏障。
@@ -169,6 +177,44 @@ Runtime 的重复或并发退出共享同一个关闭任务，每位等待者保
 `HarnessSpec.runtime_dir` 一致，且 `runtime_archive=None`。就绪后先核对只读标志、发布标记
 和 Python 可执行权限，失败时返回 `RUNTIME_MOUNT_FAILED` 并清理，不回退上传。
 独立服务和判分沙盒保持原有隔离。未配置挂载的实验仍可使用原来的归档投放方式。
+
+## 仅对正优势样本屏蔽单轮超长和重复工具调用
+
+在使用组内标量优势的 Trial 训练中，可独立启用以下配置。两项默认值分别为 `True` 和 `"off"`，不影响沿用原开关的任务。
+
+```python
+cfg = TrialAgentLoopConfig(
+    **trial_options,
+    mask_truncated_turns="positive_advantage",
+    repeated_tool_call_mode="mask",
+)
+```
+
+- `mask_truncated_turns="positive_advantage"` 按每次模型回复的 `finish_reason="length"` 记录区间，包括中间轮。只在该 session 最终优势大于零时屏蔽这些回复，其他轮保持原标签。单轮截断判断不依赖会话最终状态。不能与 `unmask_truncated_turns_at_score` 同用。布尔值 `True` 表示在导出时直接屏蔽，`False` 表示保留。
+- `repeated_tool_call_mode="mask"` 只在单次模型回复内按生成顺序判重。每轮重新计数，即使多轮被合并为同一个训练分段，也不会跨轮累计。共享前缀只计一次。只处理已声明的 GLM 工具，使用工具名和按键名排序的参数对比较，保留值的空白和大小写。同轮内须连续三次工具名、参数和返回结果都相同。换工具、参数变化、结果变化或调用无法识别时打断计数。正优势时保留前两次，从第三次起仅屏蔽完整的 `<tool_call>…</tool_call>`。可设为 `"audit"` 只统计，或 `"off"` 关闭。
+- 结果取自下一次已提交请求带回的原始回执。OpenAI 按 `tool_call_id`、Anthropic 按 `tool_use_id` 配对，按调用顺序比较。忽略回执 ID，保留内容、错误状态与其余字段。客户端没有带回完整回执、调用 ID 重复、不同分支归属不清、原始调用数量和回执数不一致时，整轮不应用重复调用屏蔽。其他策略独立运行。
+- 训练控制器按 session 聚合奖励，每组计算一次优势，再映射到各分段。先更新标签与有效监督量，再发送训练批次。worker 使用同一份优势。优势小于或等于零时，这两项都保留原有监督。其他策略留下的 `-100` 始终保留。两项只支持组内标量优势，不用于带 critic 的逐 token GAE。
+- TensorBoard 记录 `response/truncated_turns/*` 和 `response/repeated_tool_calls/*`。`candidates` 统计还有监督的截断轮数或同轮调用与返回均重复的次数，`positive_advantage` 是其中优势为正的数量，`masked_tokens` 是实际新增的忽略标签数。先处理截断，再统计剩余调用，重叠位置只扣一次。`trace_exported` 和训练轨迹 JSONL 都早于这两项处理。
+
+## 训练时检查推理复读与 GLM 工具协议
+
+在 `TrialAgentLoopConfig` 中独立设置两项策略。默认 `reasoning_repetition=None`、`glm_tool_protocol_mode="off"`。下面的配置仅审计，改成 `"mask"` 才会将命中的有效标签置为 `-100`。
+
+```python
+from xtuner.v1.rl.repetition import ReasoningRepetitionConfig
+
+cfg = TrialAgentLoopConfig(
+    **trial_options,
+    reasoning_repetition=ReasoningRepetitionConfig(mode="audit", words="all", min_count=8),
+    glm_tool_protocol_mode="audit",
+)
+```
+
+- TraceStore 先消除共享前缀的重复监督，执行回滚及原有截断策略。若奖励命中 `unmask_truncated_turns_at_score`，恢复的监督位也参与检查。训练循环按原始坐标导出有工具声明的轮次，在交接分段时检查 GLM 调用的必填字段、参数结构等。只处理仍有监督的错误位置。超时回收的完整性仍按工具屏蔽前的有效监督量判断，屏蔽后无监督的片段走既有准入流程。
+- Trainer 在批次校验后、写盘与打包前检查推理区间内连续重复的完整单词，忽略大小写。可用 `words=("hmm",)` 限定词表。命中后保留首词，屏蔽其后的重复部分。回复后缀与原始 token 无法对齐的分段计为跳过。两项策略均不改动生成文本、上下文、logprob、奖励或工具执行，各自按开关处理，不使用优势符号。
+- 训练步指标见 `response/tool_protocol/*` 与 `response/repetition/*`。前者的分母是受检工具轮内有监督的 token，后者记录分段数、无法对齐的分段数、重复区间数、候选和实际屏蔽 token 数。两个阶段的候选量不可直接相加。只看进入相应统计阶段的样本，无法从这些指标推算全部 rollout。
+
+回归用例在 `tests/rl/test_glm_tool_protocol.py` 与 `tests/rl/test_reasoning_repetition.py`，包括组合开关、共享前缀、截断恢复、零监督和梯度归一化。
 
 ## 维护接缝与验证
 

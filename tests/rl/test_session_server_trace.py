@@ -13,12 +13,15 @@ from transformers import PreTrainedTokenizerFast
 from xtuner.v1.rl.rollout import session_server as session_server_module
 from xtuner.v1.rl.rollout.chat_template import canonicalize_messages_for_chat_template
 from xtuner.v1.rl.rollout.session_server import SessionServer
-from xtuner.v1.rl.rollout.trace_store import Trie
+from xtuner.v1.rl.rollout.trace_store import RolloutTraceStore, TokenizedSegment, Trie
 
 
 def _text_store(trie: Trie):
     """Use real prefix lookups and replace only the Ray transport."""
+    store = RolloutTraceStore.__ray_metadata__.modified_class()
+    store.get_or_create = lambda sid: trie
     return SimpleNamespace(
+        commit_turn=SimpleNamespace(remote=AsyncMock(side_effect=store.commit_turn)),
         search_text=SimpleNamespace(remote=AsyncMock(side_effect=lambda sid, key, mode: trie.search_text(key, mode))),
         insert=SimpleNamespace(remote=AsyncMock(side_effect=lambda sid, key, value: trie.insert(key, value))),
     )
@@ -548,8 +551,6 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
     async def test_incremental_trace_nodes_equal_full_transport(self):
         import numpy as np
 
-        from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
-
         async def run(incremental, leased):
             server = SessionServer.__new__(SessionServer)
             server.enable_return_routed_experts = True
@@ -568,7 +569,8 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                 "messages": [{"role": "user", "content": "hello"}],
                 "routed_experts_start_len": 999,
             }  # Ignore arbitrary client crops.
-            payload = await server.on_request(request, session_server_module.FMT_OPENAI)
+            selection = session_server_module._MultimodalSelection()
+            payload = await server.on_request(request, session_server_module.FMT_OPENAI, selection=selection)
             start = payload.get("routed_experts_start_len", 0)
             self.assertEqual(start, 2 if incremental else 0)
             full = np.arange(24, dtype=np.uint16).reshape(6, 2, 2)
@@ -590,9 +592,12 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                     session_server_module.FMT_OPENAI,
                     request,
                     routed_experts_start_len=start,
+                    selection=selection,
                     lease=SimpleNamespace(request_id="request-1", model_step=3) if leased else None,
                 )
-            return [call.kwargs["value"] for call in server.store.insert.remote.await_args_list]
+            self.assertEqual(server.store.search_text.remote.await_count, 1 if leased else 2)
+            server.store.commit_turn.remote.assert_awaited_once()
+            return list(server.store.commit_turn.remote.await_args.args[2:5:2])
 
         for leased in (False, True):
             with self.subTest(leased=leased):
@@ -606,8 +611,6 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(right.routed_experts_shared, leased)
 
     async def test_crop_requires_complete_trace_and_verified_backend(self):
-        from xtuner.v1.rl.rollout.trace_store import TokenizedSegment
-
         for capability, expert in [(False, "ref"), (True, None)]:
             server = SessionServer.__new__(SessionServer)
             server.enable_return_routed_experts = True
@@ -621,6 +624,190 @@ class TestIncrementalSessionRoutedExperts(unittest.IsolatedAsyncioTestCase):
             server.store = _text_store(trie)
             payload = await server.on_request({"session_id": "s", "messages": []}, session_server_module.FMT_OPENAI)
             self.assertNotIn("routed_experts_start_len", payload)
+
+
+class TestPreparedPromptReuse(unittest.IsolatedAsyncioTestCase):
+    """复用请求渲染和前缀，核对回写内容与原协议一致。"""
+
+    async def test_on_request_never_mutates_caller_messages(self):
+        server = SessionServer.__new__(SessionServer)
+        server.tokenizer = Mock()
+        server.tokenizer.apply_chat_template.return_value = "rendered prompt"
+        server.tokenizer.encode.return_value = [11]
+        server.stop_word = "<eos>"
+        server.enable_return_routed_experts = False
+        server.store = _text_store(Trie())
+        messages = [
+            {"role": "user", "content": "hi"},
+            {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok<eos>"}],
+                "tool_calls": [
+                    {"id": "call_1", "type": "function", "function": {"name": "Bash", "arguments": '{"cmd": "pwd"}'}}
+                ],
+            },
+        ]
+        before = copy.deepcopy(messages)
+        await server.on_request(
+            {"model": "test-model", "session_id": "cow", "messages": messages},
+            session_server_module.FMT_OPENAI,
+        )
+        self.assertEqual(messages, before)
+
+    async def test_prepared_prompt_reuses_delta_and_rejects_stale_commit(self):
+        for grow in (False, True):
+            server = SessionServer.__new__(SessionServer)
+            server.tokenizer = Mock()
+            server.tokenizer.apply_chat_template.side_effect = ["abc", "abcX<eos>"]
+            server._reorders_parallel_tool_results = False
+            server.tokenizer.encode.return_value = [2, 3]
+            server.stop_word = "<eos>"
+            server.enable_return_routed_experts = False
+            server.multimodal_trace_image_token_id = 42
+            trie = Trie()
+            trie.insert("a", TokenizedSegment(text="a", token_ids=[1], image_keys=[]))
+            server.store = _text_store(trie)
+            request = {"session_id": "s", "messages": [{"role": "user", "content": "hi"}]}
+            response = {
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "X"},
+                        "finish_reason": "stop",
+                        "output_ids": [4],
+                        "output_token_logprobs": [[-0.1, 4]],
+                    }
+                ]
+            }
+            selection = session_server_module._MultimodalSelection()
+            payload = await server.on_request(request, session_server_module.FMT_OPENAI, selection=selection)
+            self.assertEqual(payload["input_ids"], [1, 2, 3])
+            self.assertEqual(selection.prepared.prefix.token_ids_bytes, b"")
+            # 伪造转发回执不得污染准备时保存的前缀，或放行后续图片复用。
+            payload["input_ids"][0] = 9
+            if grow:
+                trie.insert("ab", TokenizedSegment(text="b", token_ids=[2]))
+            operation = server.on_response(
+                response,
+                session_server_module.FMT_OPENAI,
+                request,
+                lease=SimpleNamespace(request_id="r", model_step=0),
+                selection=selection,
+                forwarded_input_ids=payload["input_ids"],
+            )
+            if grow:
+                with self.assertRaisesRegex(ValueError, "Trace prefix changed"):
+                    await operation
+                self.assertEqual(trie.keys(), ["a", "ab"])
+            else:
+                await operation
+                _, nodes = trie.search("abcX<eos>")
+                self.assertEqual([n.value.token_ids for n in nodes], [[1], [2, 3], [4]])
+                self.assertIsNone(nodes[-1].value.image_keys)
+            server.store.search_text.remote.assert_awaited_once_with("s", "abc", "prepare_mm")
+            server.store.commit_turn.remote.assert_awaited_once()
+            self.assertEqual(server.tokenizer.apply_chat_template.call_count, 2)
+            server.tokenizer.encode.assert_called_once_with("bc", add_special_tokens=False)
+
+    async def test_prepared_single_assistant_conversion_matches_full_history(self):
+        tokenizer = PreTrainedTokenizerFast(
+            tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+            chat_template=(
+                "{% for message in messages %}{{ message['role'] }}:{{ message.get('content') or '' }}"
+                "{% for call in message.get('tool_calls', []) %}{{ call['function'] | tojson }}{% endfor %}"
+                "<eos>{% endfor %}{% if add_generation_prompt %}assistant:{% endif %}"
+            ),
+        )
+        request = {
+            "model": "test-model",
+            "max_tokens": 8192,
+            "session_id": "single-assistant",
+            "system": [{"type": "text", "text": "RULE "}],
+            "messages": [
+                {"role": "user", "content": "Run the tool"},
+                {
+                    "role": "assistant",
+                    "content": [{"type": "tool_use", "id": "call_0", "name": "Bash", "input": {"cmd": "pwd"}}],
+                },
+                {"role": "system", "content": [{"type": "text", "text": "LATE "}]},
+                {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "call_0", "content": "ok"}]},
+            ],
+        }
+        cases = [
+            ("empty-content", [], "end_turn", []),
+            (
+                "thinking-tools",
+                [
+                    {"type": "thinking", "thinking": "plan", "signature": "sig"},
+                    {"type": "text", "text": "running"},
+                    {"type": "tool_use", "id": "call_1", "name": "Bash", "input": {"command": "pwd"}},
+                ],
+                "tool_use",
+                [10, 11],
+            ),
+        ]
+
+        async def run(response, prepared_path: bool, merge_inline_system: bool):
+            server = SessionServer.__new__(SessionServer)
+            server.tokenizer = tokenizer
+            server.stop_word = "<eos>"
+            server.enable_return_routed_experts = False
+            server._merge_anthropic_system = merge_inline_system
+            server.store = _text_store(Trie())
+            selection = session_server_module._MultimodalSelection() if prepared_path else None
+            if prepared_path:
+                await server.on_request(request, session_server_module.FMT_ANTHROPIC, selection=selection)
+            await server.on_response(
+                response,
+                session_server_module.FMT_ANTHROPIC,
+                request,
+                lease=SimpleNamespace(request_id="r1", model_step=0),
+                selection=selection,
+            )
+            server.store.commit_turn.remote.assert_awaited_once()
+            args = server.store.commit_turn.remote.await_args.args
+            return args[2], args[4]
+
+        for case_name, content, stop_reason, output_ids in cases:
+            response = {
+                "type": "message",
+                "content": content,
+                "stop_reason": stop_reason,
+                "output_ids": output_ids,
+                "output_token_logprobs": [[-0.1, token] for token in output_ids],
+            }
+            assistant_anthropic_msg = session_server_module._anthropic_response_to_assistant_message(response)
+            has_assistant = any(
+                b["type"] in ("thinking", "tool_use") or (b["type"] == "text" and b.get("text"))
+                for b in assistant_anthropic_msg["content"]
+            )
+            for merge_inline_system in (False, True):
+                with self.subTest(case=case_name, merge_inline_system=merge_inline_system):
+                    if has_assistant:
+                        # Independent oracle: convert the full history and new assistant once.
+                        full_req = {
+                            **request,
+                            "messages": [*request["messages"], copy.deepcopy(assistant_anthropic_msg)],
+                        }
+                        full_openai, _ = session_server_module._anthropic_request_to_openai(
+                            full_req, merge_inline_system=merge_inline_system
+                        )
+                        truth_messages, truth_assistant = full_openai[:-1], full_openai[-1]
+                    else:
+                        truth_messages, _ = session_server_module._anthropic_request_to_openai(
+                            request, merge_inline_system=merge_inline_system
+                        )
+                        truth_assistant = {"role": "assistant", "content": ""}
+                    expected_messages = [*truth_messages, truth_assistant]
+                    direct_delta, direct_response = await run(copy.deepcopy(response), False, merge_inline_system)
+                    prepared_delta, prepared_response = await run(copy.deepcopy(response), True, merge_inline_system)
+                    self.assertIsNotNone(direct_response.messages)
+                    self.assertEqual(direct_response.messages, expected_messages)
+                    self.assertEqual(prepared_response.messages, expected_messages)
+                    for direct, prepared in ((direct_delta, prepared_delta), (direct_response, prepared_response)):
+                        self.assertEqual(direct.text, prepared.text)
+                        self.assertEqual(direct.token_ids, prepared.token_ids)
+                        self.assertEqual(direct.labels, prepared.labels)
+                        self.assertEqual(direct.logprobs, prepared.logprobs)
 
 
 class TestEvaluateOffsetHandling(unittest.IsolatedAsyncioTestCase):

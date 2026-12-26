@@ -26,7 +26,13 @@ from xtuner.v1.data_proto.rl_data import (
     discard_rollout_state,
     get_group_status,
 )
-from xtuner.v1.rl.agent_loop.agent_loop import AgentLoopConfig, BaseAgentLoop, maybe_filter_invalid_sample
+from xtuner.v1.rl.agent_loop.agent_loop import (
+    AgentLoopConfig,
+    BaseAgentLoop,
+    GLMToolProtocolMode,
+    apply_glm_tool_protocol,
+    maybe_filter_invalid_sample,
+)
 from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
@@ -49,7 +55,13 @@ from xtuner.v1.rl.observability import (
 )
 from xtuner.v1.rl.rollout.controller import RolloutControllerProxy
 from xtuner.v1.rl.rollout.multimodal import image_training_info
-from xtuner.v1.rl.rollout.trace_store import TraceExportStats, get_store, release_and_discard_rollout_groups
+from xtuner.v1.rl.rollout.trace_store import (
+    TraceExportStats,
+    call_trace_store,
+    get_store,
+    release_and_discard_rollout_groups,
+)
+from xtuner.v1.rl.tool_protocol import GLMToolDetector, ToolTurn
 from xtuner.v1.rl.utils import await_owned_operation
 from xtuner.v1.rl.utils.async_utils import finish_owned
 
@@ -58,6 +70,8 @@ from .trial.execution import execute_trial
 
 
 class TraceData(TypedDict):
+    tool_turns: NotRequired[list[ToolTurn]]
+    truncated_turn_spans: NotRequired[list[tuple[int, int]]]
     image_data: NotRequired[list[str]]
     image_data_in_response: NotRequired[bool]
     input_ids: list[int]
@@ -265,7 +279,10 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     supports_expired_rerollout: Literal[False] = False  # A settled Attempt permanently retires its SID.
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
-    mask_truncated_turns: bool = True  # 默认将 finish_reason=="length" 的单轮标签掩码为 -100；依赖截断叶施加惩罚的场景（如 OverlongRLOO）可显式传 False。
+    glm_tool_protocol_mode: GLMToolProtocolMode = "off"
+    repeated_tool_call_mode: GLMToolProtocolMode = "off"
+    # True 在导出时屏蔽，False 保留，positive_advantage 等训练器算出优势后再处理。
+    mask_truncated_turns: bool | Literal["positive_advantage"] = True
     unmask_truncated_turns_at_score: float | None = Field(default=None, allow_inf_nan=False)
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
@@ -289,6 +306,12 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     min_reward_std: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     observability: bool = True
     rate_limit_backoff_s: float = Field(default=5.0, gt=0)
+
+    @model_validator(mode="after")
+    def validate_truncation_policy(self):
+        if self.mask_truncated_turns == "positive_advantage" and self.unmask_truncated_turns_at_score is not None:
+            raise ValueError("Cannot combine positive_advantage with a reward-based truncation exception")
+        return self
 
     @model_validator(mode="after")
     def validate_single_admission_owner(self):
@@ -336,6 +359,12 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             enable_batch_judge=config.enable_batch_judge,
         )
         self.config: TrialAgentLoopConfig = config
+        self.tool_detector = (
+            GLMToolDetector(self.tokenizer)
+            if config.mode == "train"
+            and (config.glm_tool_protocol_mode != "off" or config.repeated_tool_call_mode != "off")
+            else None
+        )
         self._semaphore: asyncio.Semaphore = asyncio.Semaphore(config.max_concurrent_samples)
         if config.shared_concurrency_pool is not None:
             # Shared pool tasks share one event-loop-scoped AdaptiveConcurrencyGate rather than polling independently.
@@ -513,11 +542,15 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         exported: list[TraceData] | Failure
         try:
             with observation.phase("trace/export") if observation else nullcontext() as span:
-                result = await self.trace_store.export_session.remote(
+                result = await call_trace_store(
+                    self.trace_store,
+                    "export_session",
                     ctx.session_id,
                     request_ids,
+                    observation=span.attributes if span is not None else None,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
                     mask_truncated_turns=mask_truncated,
+                    **({"include_tool_turns": True} if self.tool_detector is not None else {}),
                     return_stats=observation is not None,
                 )
                 if isinstance(result, tuple):
@@ -644,6 +677,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     pack=self.config.limits.pack,
                     timeout_failure=timeout_failure,
                     processor=self.processor,
+                    tool_detector=self.tool_detector,
+                    mask_glm_tool_errors=self.config.glm_tool_protocol_mode == "mask",
+                    audit_glm_tool_errors=self.config.glm_tool_protocol_mode != "off",
+                    repeated_tool_call_mode=self.config.repeated_tool_call_mode,
                 )
             except Exception as exc:
                 settled = not isinstance(exc, _TrainingSegmentCleanupError)
@@ -807,9 +844,17 @@ def materialize_training_segments(
     pack: int,
     timeout_failure: Failure | None = None,
     processor: Any = None,
+    tool_detector: GLMToolDetector | None = None,
+    mask_glm_tool_errors: bool = False,
+    audit_glm_tool_errors: bool = True,
+    repeated_tool_call_mode: GLMToolProtocolMode = "off",
 ) -> list[RolloutState] | Failure:
     """Transfer real routing refs to samples before the Store can release its
     last ref."""
+    if mask_glm_tool_errors and tool_detector is None:
+        raise ValueError("mask_glm_tool_errors=True requires tool_detector")
+    if repeated_tool_call_mode != "off" and tool_detector is None:
+        raise ValueError("Repeated tool call detection requires tool_detector")
     if not exported:
         return Failure("TRACE_INCOMPLETE", "trace", "no committed training segments")
     if any(len(item["input_ids"]) > pack for item in exported):
@@ -843,6 +888,8 @@ def materialize_training_segments(
                 agent_trace_segment_count=len(exported),
                 request_ids=item["request_ids"],
             )
+            if "truncated_turn_spans" in item:
+                part.extra_fields["truncated_turn_spans"] = item["truncated_turn_spans"]
             if timeout_failure is not None:
                 part.finish_reason = "timeout"
                 part.extra_fields.update(agent_status="timeout", agent_timeout=asdict(timeout_failure))
@@ -861,7 +908,17 @@ def materialize_training_segments(
                 put_to_ray(part)
             part.set_training_fields(input_ids=item["input_ids"], labels=item["labels"], logprobs=item["logprobs"])
             assert part.train_meta is not None
+            # 超时回收先看原始监督量。仅因工具屏蔽清零的分段交由训练准入处理。
             supervised_tokens += part.train_meta.supervised_tokens
+            if tool_detector is not None:
+                apply_glm_tool_protocol(
+                    part,
+                    tool_turns=item["tool_turns"],
+                    tool_detector=tool_detector,
+                    mask_errors=mask_glm_tool_errors,
+                    audit_errors=audit_glm_tool_errors,
+                    repeated_tool_call_mode=repeated_tool_call_mode,
+                )
         if timeout_failure is not None and supervised_tokens == 0:
             return Failure("TRACE_INCOMPLETE", "trace", "timeout trace has no supervised tokens")
         handed_off = True

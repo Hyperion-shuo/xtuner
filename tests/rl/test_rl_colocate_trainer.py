@@ -194,7 +194,10 @@ class TestRLColocateTrainer(unittest.TestCase):
                 _TaskRunner(
                     task_name="train_task",
                     agent_loop=_build_fake_agent_loop(),
-                    produce_strategy=AsyncProduceStrategyConfig(over_sample_threshold=0.0).build(),
+                    # Match the cross-weight FlexWindow path used by the training recipes.
+                    produce_strategy=AsyncProduceStrategyConfig(over_sample_threshold=0.0).build(
+                        retain_live_tasks=True
+                    ),
                     sampler=_FakeSampler(),
                     weight=1.0,
                     order=0,

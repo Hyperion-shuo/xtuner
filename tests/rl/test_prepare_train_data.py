@@ -433,7 +433,8 @@ class TestPrepareRolloutItems(unittest.TestCase):
 
         plan = self._plan(len(prepared["rollout_items"]))
         with patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value):
-            advantages = controller._prepare_group_targets(prepared, plan)
+            advantages = controller._prepare_group_targets(prepared)
+            controller._install_group_targets(advantages, plan, 1)
         return (
             prepared["rollout_items"],
             advantages,
@@ -511,7 +512,10 @@ class TestPrepareRolloutItems(unittest.TestCase):
         self.assertEqual(controller.advantage_estimator.calls, [])
         self.assertNotIn("advantages", prepared)
         with patch("xtuner.v1.rl.trainer.controller.ray.get", side_effect=lambda value, timeout=None: value):
-            self.assertEqual(controller._prepare_group_targets(prepared, self._plan(1)), [1.0])
+            advantages = controller._prepare_group_targets(prepared)
+            self.assertEqual(advantages, [1.0])
+            controller._install_group_targets(advantages, self._plan(1), 1)
+            controller.workers[0].set_advantages.remote.assert_called_once_with([1.0])
         self.assertEqual(len(controller.advantage_estimator.calls), 1)
 
     def test_critic_batch_requires_target_padding_fields(self):

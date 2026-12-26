@@ -1,4 +1,7 @@
+import os
 import time
+import zlib
+from array import array
 from bisect import bisect_right
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Literal, Optional, Sequence, Tuple, TypedDict
@@ -7,6 +10,7 @@ import ray
 from pydantic import BaseModel, ConfigDict, Field
 
 from xtuner.v1.data_proto.rl_data import RolloutState, discard_rollout_state
+from xtuner.v1.rl.tool_protocol import ToolResults, ToolTurn, ordered_call_ids
 from xtuner.v1.utils import get_logger
 
 from .trace_selection import _select_train_trace_segments
@@ -18,8 +22,9 @@ _handle_cache: Any = None
 _MULTIMODAL_PREFIX = "native-mm-prefix:"
 
 
-def slice_delta_after_prefix(prompt_text: str, matched_prefix: str, shared_stop_text: str = "") -> str:
-    delta = prompt_text[len(matched_prefix) :]
+def slice_delta_after_prefix(prompt_text: str, matched_prefix: str | int, shared_stop_text: str = "") -> str:
+    matched_len = matched_prefix if isinstance(matched_prefix, int) else len(matched_prefix)
+    delta = prompt_text[matched_len:]
     if shared_stop_text and delta:
         stripped = delta.lstrip("\n")
         if stripped.startswith(shared_stop_text):
@@ -69,6 +74,23 @@ def _compact_text(text: str, limit: int = 256) -> str:
     return f"{text[:half]} ... {text[-half:]}"
 
 
+def _pack_token_ids(segments: Sequence[Any]) -> bytes:
+    """Pack segment token ids into one int32 buffer (no TreeNode metadata)."""
+    buf = array("i")
+    for segment in segments:
+        buf.extend(segment.token_ids)
+    return buf.tobytes()
+
+
+def unpack_token_ids(raw: bytes) -> list[int]:
+    """Decode an int32 buffer produced by ``_pack_token_ids``."""
+    if not raw:
+        return []
+    buf = array("i")
+    buf.frombytes(raw)
+    return buf.tolist()
+
+
 def _mismatch_window(left: str, right: str, *, radius: int = 160) -> dict[str, Any]:
     prefix_len = _common_prefix_len(left, right)
     start = max(prefix_len - radius, 0)
@@ -106,6 +128,53 @@ def _resolve_routed_experts(expert_keys: List[Any], session_id: str) -> List[Any
         f"Inconsistent routed_experts in session {session_id!r}: {sum(present)}/{len(present)} trace nodes carry "
         "routed experts; the trace mixes MoE turns with missing-expert turns and cannot be exported."
     )
+
+
+def _confirmed_tool_results(terminals: list["TokenizedSegment"]) -> dict[str, tuple[bool, ...]]:
+    """Match a later receipt to exactly one earlier assistant response inside this session."""
+    owners: dict[tuple[str, ...], str | None] = {}
+    matches: dict[str, tuple[bool, ...]] = {}
+    for segment in terminals:
+        receipt = segment.previous_tool_results
+        if receipt is not None and (owner := owners.get(receipt.call_ids)) is not None:
+            # 同一调用组有多份后续回执时，无法确认唯一分支，保留监督。
+            matches[owner] = receipt.matches if owner not in matches else ()
+        if not segment.messages or not segment.request_id:
+            continue
+        assistant = segment.messages[-1]
+        ids = ordered_call_ids(assistant.get("tool_calls") or [])
+        if not ids:
+            continue
+        if ids in owners:
+            previous = owners[ids]
+            if previous is not None:
+                matches.pop(previous, None)
+            owners[ids] = None
+        else:
+            owners[ids] = segment.request_id
+    return matches
+
+
+def _tool_turn_for_segment(
+    seg: "TokenizedSegment", offset: int, size: int, result_matches: tuple[bool, ...]
+) -> ToolTurn | None:
+    if (
+        seg.labels is not None
+        and len(seg.labels) == size
+        and seg.finish_reason is not None
+        and isinstance(seg.tools, list)
+        and seg.tools
+        and any(label != -100 for label in seg.labels)
+    ):
+        return ToolTurn.from_tools(
+            offset,
+            offset + size,
+            seg.request_id or "",
+            seg.tools,
+            seg.finish_reason == "length",
+            result_matches=result_matches,
+        )
+    return None
 
 
 def _assemble_trace(nodes: List["TreeNode"], session_id: str) -> dict:
@@ -230,6 +299,7 @@ class TokenizedSegment(BaseModel):
     # the field existed; export reports ``None`` when any assistant turn is
     # unknown instead of silently undercounting.
     tool_call_count: int | None = Field(default=None, repr=False)
+    previous_tool_results: ToolResults | None = Field(default=None, repr=False)
     # Shared refs survive this store's release through Ray reference counting; legacy refs are freed explicitly.
     routed_experts_shared: bool = False
     length: int | None = None
@@ -265,7 +335,7 @@ class TokenizedSegment(BaseModel):
         assert len(self.token_ids) == len(self.labels) == len(self.logprobs)
 
 
-TextLookup = Literal["prepare", "trace", "trace_mm"]
+TextLookup = Literal["prepare", "prepare_mm", "trace", "trace_mm"]
 
 
 @dataclass
@@ -276,7 +346,7 @@ class TextPrefix:
     segment_count: int
     token_count: int
     routed: bool
-    token_ids: list[int]
+    token_ids_bytes: bytes = b""
     shared_stop_text: str = ""
     text_mm_eligible: bool = True
     expert_layout: tuple[int, int, str] | None = None
@@ -311,6 +381,59 @@ class Trie:
         """Initialize the prefix tree (Trie)."""
         self.root = TreeNode(value=None, parent=None)
 
+    def _walk(self, text: str, start: TreeNode | None = None) -> tuple[int, TreeNode, list[TreeNode]]:
+        """Walk ``text`` with an integer cursor; returns (matched_len,
+        last_node, matched_nodes)."""
+        node = self.root if start is None else start
+        pos = 0
+        text_len = len(text)
+        matched_nodes: list[TreeNode] = []
+        while pos < text_len:
+            best_prefix = ""
+            for token in node.children:
+                if text.startswith(token, pos) and len(token) > len(best_prefix):
+                    best_prefix = token
+            if not best_prefix:
+                break
+            node = node.children[best_prefix]
+            matched_nodes.append(node)
+            pos += len(best_prefix)
+        return pos, node, matched_nodes
+
+    @staticmethod
+    def _check_conflict(old_value: Any, new_value: Any) -> None:
+        if old_value is not None and (
+            getattr(old_value, "request_id", None) is not None or getattr(new_value, "request_id", None) is not None
+        ):
+            # A committed request owns its path prefix; another request must never overwrite or erase it.
+            raise ValueError(
+                f"Conflicting trace write: old_request_id={getattr(old_value, 'request_id', None)} "
+                f"new_request_id={getattr(new_value, 'request_id', None)}"
+            )
+
+    def _ensure_from(self, start: TreeNode, suffix: str) -> TreeNode:
+        """Walk ``suffix`` from ``start``, creating one node for the
+        remainder."""
+        pos, node, _ = self._walk(suffix, start)
+        if pos < len(suffix):
+            child = TreeNode(value=None, parent=node)
+            node.children[suffix[pos:]] = child
+            node = child
+        return node
+
+    def _summarize_path(self, text: str) -> tuple[TextPrefix, TreeNode, list[Any]]:
+        """Walk ``text`` once and summarize its valued path segments."""
+        pos, node, matched_nodes = self._walk(text)
+        segments: list[Any] = [matched.value for matched in matched_nodes if matched.value is not None]
+        summary = TextPrefix(
+            matched_chars=pos,
+            segment_count=len(segments),
+            token_count=sum(len(seg.token_ids) for seg in segments),
+            routed=bool(segments) and all(seg.expert_key is not None for seg in segments),
+            shared_stop_text=segments[-1].shared_stop_text if segments else "",
+        )
+        return summary, node, segments
+
     def keys(self) -> List[str]:
         """Get all keys (i.e., strings) stored in the Trie."""
         result = []
@@ -329,31 +452,10 @@ class Trie:
             key (str): The key string to insert.
             value (Any): The value to store at the destination node.
         """
-        node = self.root
-        while key:
-            best_prefix = ""
-            for token in node.children:
-                if key.startswith(token) and len(token) > len(best_prefix):
-                    best_prefix = token
-
-            if best_prefix:
-                node = node.children[best_prefix]
-                key = key[len(best_prefix) :]
-            else:
-                # create a new child node for the remaining key
-                node.children[key] = TreeNode(value=None, parent=node)
-                node = node.children[key]
-                break
-
+        node = self._ensure_from(self.root, key)
+        # Conflict check precedes any write so failed writes cannot pollute written_at.
+        self._check_conflict(node.value, value)
         node.written_at = time.time()
-        if node.value is not None and (
-            getattr(node.value, "request_id", None) is not None or getattr(value, "request_id", None) is not None
-        ):
-            # A committed request owns its path prefix; another request must never overwrite or erase it.
-            raise ValueError(
-                f"Conflicting trace write: old_request_id={getattr(node.value, 'request_id', None)} "
-                f"new_request_id={getattr(value, 'request_id', None)}"
-            )
         node.value = value
 
     def search(self, text: str, filter_none: bool = False) -> Tuple[str, List["TreeNode"]]:
@@ -368,45 +470,17 @@ class Trie:
             Tuple[str, List["TreeNode"]]: A tuple containing the matched longest prefix string
             and a list of nodes along the matched path (excluding the root).
         """
-        node = self.root
-        key_path, matched_nodes = [], []
-
-        while text:
-            best_prefix = ""
-            for token in node.children:
-                if text.startswith(token) and len(token) > len(best_prefix):
-                    best_prefix = token
-
-            if best_prefix:
-                node = node.children[best_prefix]
-                matched_nodes.append(node)
-                key_path.append(best_prefix)
-                text = text[len(best_prefix) :]
-            else:
-                break
-
+        pos, _, matched_nodes = self._walk(text)
         if filter_none:
             matched_nodes = [n for n in matched_nodes if n.value is not None]
-
-        return "".join(key_path), matched_nodes
+        return text[:pos], matched_nodes
 
     def search_text(self, text: str, mode: TextLookup) -> TextPrefix:
-        """Return a text match without exposing the trie's parent and child links."""
-        prefix, nodes = self.search(text)
-        # 已释放的节点仍可匹配文本，但不再贡献 token 和路由。
-        segments: list[TokenizedSegment] = [node.value for node in nodes if node.value is not None]
-        result = TextPrefix(
-            matched_chars=len(prefix),
-            segment_count=len(segments),
-            token_count=sum(len(seg.token_ids) for seg in segments),
-            routed=all(seg.expert_key is not None for seg in segments),
-            token_ids=[],
-            shared_stop_text=segments[-1].shared_stop_text if segments else "",
-        )
+        """只返回命中路径的摘要，纯文本回写无需重传 token。"""
+        result, _, segments = self._summarize_path(text)
         if mode != "trace":
-            for seg in segments:
-                result.token_ids.extend(seg.token_ids)
-        if mode == "trace_mm" and segments:
+            result.token_ids_bytes = _pack_token_ids(segments)
+        if mode in ("trace_mm", "prepare_mm") and segments:
             result.expert_layout = segments[0].expert_layout
             result.text_mm_eligible = all(
                 seg.image_keys == [] and seg.expert_layout == result.expert_layout for seg in segments
@@ -482,12 +556,26 @@ class RolloutTraceStore:
     """Actor for managing trace stores (Tries) across different rollout
     sessions."""
 
-    def __init__(self):
+    def __init__(self, shard_count: int = 1):
         """Initialize the rollout trace store actor."""
         self.sessions: Dict[str, Trie] = {}
         self.objects: Dict[str, ray.ObjectRef] = {}
         self.updated_at: Dict[str, float] = {}
         self._discarded_sessions: set[str] = set()
+        self._shard_count = int(shard_count)
+
+    def shard_count(self) -> int:
+        """Return the declared shard count of this store deployment."""
+        return self._shard_count
+
+    def timed_call(self, session_id: str, method: str, submitted: float, args: tuple, kwargs: dict):
+        """在同一个 actor 调用里计时，避免额外探针加重排队。"""
+        dispatch_s = time.time() - submitted
+        if method not in _TIMED_METHODS:
+            raise ValueError(f"Unsupported trace store timing method: {method}")
+        start = time.perf_counter()
+        result = getattr(self, method)(session_id, *args, **kwargs)
+        return result, time.perf_counter() - start, dispatch_s, _session_shard_index(session_id, self._shard_count)
 
     def export_session(
         self,
@@ -495,7 +583,8 @@ class RolloutTraceStore:
         observed_request_ids: Sequence[str] | None = None,
         *,
         enable_last_assistant_rollback: bool = False,
-        mask_truncated_turns: bool = True,
+        mask_truncated_turns: bool | Literal["positive_advantage"] = True,
+        include_tool_turns: bool = False,
         require_routed_experts: bool = False,
         return_stats: bool = False,
     ):
@@ -509,6 +598,7 @@ class RolloutTraceStore:
         By default, ``mask_truncated_turns=True`` masks labels on turns with ``finish_reason == "length"`` to ``-100``
         while preserving terminal ``finish_reason`` and earlier normal turns; callers that rely on supervising
         truncated leaves (such as ``OverlongRLOO``) may pass ``mask_truncated_turns=False``.
+        With ``"positive_advantage"`` retain labels and export each owned truncated response span for the Trainer.
         """
         from mini_agent import Failure
 
@@ -575,6 +665,12 @@ class RolloutTraceStore:
             enabled=enable_last_assistant_rollback,
         )
         retained = {ordered[index] for index in selection["retained_segment_indices"]}
+        # 按 Store 提交顺序配对。只使用本次已观察且未回滚的请求，跨叶共享的调用仍只监督一次。
+        result_matches = (
+            _confirmed_tool_results([node.value for _, node in terminals if node.value.request_id in retained])
+            if include_tool_turns
+            else {}
+        )
         # Determine leaves before rollback: deleting a child cannot promote an
         # ancestor into a fresh training sample.
         leaves = [rid for rid in ordered if rid not in parents and rid in retained]
@@ -593,14 +689,30 @@ class RolloutTraceStore:
                 path.append(node)
                 node = node.parent
             offset = 0
+            turns: list[ToolTurn] = []
+            truncated: list[tuple[int, int]] = []
             for node in reversed(path):
                 size = len(node.value.token_ids)
                 if id(node) in claimed:
                     trace["labels"][offset : offset + size] = [-100] * size
-                elif mask_truncated_turns and node.value.finish_reason == "length":
+                elif mask_truncated_turns is True and node.value.finish_reason == "length":
                     trace["labels"][offset : offset + size] = [-100] * size
                     truncated_masked_node_ids.add(id(node))
+                else:
+                    # 只记录本分段拥有的原始 assistant 区间。工具回执与共享前缀不参与二次屏蔽。
+                    if mask_truncated_turns == "positive_advantage" and node.value.finish_reason == "length" and size:
+                        truncated.append((offset, offset + size))
+                    if include_tool_turns:
+                        turn = _tool_turn_for_segment(
+                            node.value, offset, size, result_matches.get(node.value.request_id, ())
+                        )
+                        if turn is not None:
+                            turns.append(turn)
                 offset += size
+            if mask_truncated_turns == "positive_advantage":
+                trace["truncated_turn_spans"] = truncated
+            if include_tool_turns:
+                trace["tool_turns"] = turns
             # Claim actual shared nodes, not request IDs: another branch may
             # reuse only a request's prompt while keeping its response unique.
             claimed.update(id(node) for node in path)
@@ -841,10 +953,94 @@ class RolloutTraceStore:
         """Search the longest text prefix and return a compact TextPrefix without TreeNode links."""
         return self.get_or_create(session_id).search_text(text, mode)
 
+    def commit_turn(
+        self,
+        session_id: str,
+        old_prompt: str,
+        delta_segment: Any | None,
+        response_suffix: str,
+        response_segment: Any | None,
+        *,
+        expected_matched_len: int | None = None,
+        expected_prefix_len: int | None = None,
+        require_complete_experts: bool = False,
+    ) -> None:
+        """Verify guards, pre-check both target keys, then atomically write one
+        turn."""
+        if session_id in self._discarded_sessions:
+            return None
+        trie = self.get_or_create(session_id)
+        prefix, base_node, _ = trie._summarize_path(old_prompt)
+        pos = prefix.matched_chars
+        actual_prefix_len = prefix.token_count
+
+        # 1. Fail-closed prefix / incremental R3 guards against the latest Trie.
+        if expected_matched_len is not None or expected_prefix_len is not None or require_complete_experts:
+            if require_complete_experts and (actual_prefix_len != expected_prefix_len or not prefix.routed):
+                raise ValueError("Incremental R3 requires an unchanged, complete trace prefix")
+            if expected_matched_len is not None and pos != expected_matched_len:
+                raise ValueError(
+                    f"Trace prefix changed before commit: expected matched_len={expected_matched_len}, got {pos}"
+                )
+            if expected_prefix_len is not None and actual_prefix_len != expected_prefix_len:
+                raise ValueError(
+                    f"Trace prefix changed before commit: expected prefix_len={expected_prefix_len}, "
+                    f"got {actual_prefix_len}"
+                )
+
+        # 2. Pre-check both target keys from the root before mutating the Trie so
+        #    overlapping prefixes (e.g., an existing longer edge on an ancestor)
+        #    cannot bypass conflict checks or leave a half-written delta node.
+        old_prompt_exists = pos == len(old_prompt)
+        if delta_segment is not None and old_prompt_exists:
+            trie._check_conflict(base_node.value, delta_segment)
+
+        full_response_key = old_prompt + response_suffix
+        response_match: tuple[int, TreeNode] | None = None
+        if response_segment is not None:
+            if not response_suffix:
+                # Both segments land on old_prompt.
+                existing_val = (
+                    delta_segment if delta_segment is not None else (base_node.value if old_prompt_exists else None)
+                )
+                trie._check_conflict(existing_val, response_segment)
+            else:
+                rpos, candidate, _ = trie._walk(full_response_key)
+                if rpos == len(full_response_key):
+                    trie._check_conflict(candidate.value, response_segment)
+                response_match = (rpos, candidate)
+
+        # 3. Single-phase mutation: separate timestamps preserve legacy
+        #    _latest_chain ordering (response strictly newer than delta).
+        if delta_segment is None and response_segment is None:
+            return
+        delta_node: TreeNode | None = None
+        if delta_segment is not None:
+            delta_node = base_node if old_prompt_exists else trie._ensure_from(base_node, old_prompt[pos:])
+            delta_node.written_at = time.time()
+            delta_node.value = delta_segment
+        if response_segment is not None:
+            if not response_suffix and delta_node is not None:
+                resp_node = delta_node
+            elif response_match is not None:
+                # Reuse the pre-check cursor instead of walking from the root again.
+                rpos, candidate = response_match
+                resp_node = (
+                    candidate
+                    if rpos == len(full_response_key)
+                    else trie._ensure_from(candidate, full_response_key[rpos:])
+                )
+            else:
+                resp_node = trie._ensure_from(trie.root, full_response_key)
+            resp_node.written_at = time.time()
+            resp_node.value = response_segment
+
     def commit_multimodal_turn(
         self, session_id: str, prefix: str, prompt: TokenizedSegment | None, response: TokenizedSegment
     ) -> None:
         """Publish both nodes in one actor call so partial exports see only finished turns."""
+        if session_id in self._discarded_sessions:
+            return
         request_id = response.request_id
         if (
             not request_id
@@ -1106,54 +1302,242 @@ class RolloutTraceStore:
         return [self.objects[key] for key in keys if key in self.objects]
 
 
-def get_store():
-    """Process-local cached handle to the singleton store actor.
+_TIMED_METHODS = frozenset(
+    {
+        "search_text",
+        "commit_turn",
+        "export_session",
+        "find_multimodal_text_prefix",
+        "find_multimodal_prefix",
+        "commit_multimodal_turn",
+    }
+)
 
-    Fast path: ``ray.get_actor`` from the fixed XTuner rollout namespace if
-    another caller has already created it. Slow path: create the actor under
-    the reserved ``(namespace, name)`` pair; race with concurrent creators is
-    handled by catching the "name already taken" ValueError and re-looking-up.
+
+async def call_trace_store(
+    store: Any, method: str, session_id: str, *args: Any, observation: dict | None = None, **kwargs: Any
+) -> Any:
+    """保留原有返回类型。跨机时间只用于诊断，往返和执行时间分别使用单调时钟。"""
+    if observation is None or os.environ.get("XTUNER_TRACE_STORE_TIMING") != "1":
+        return await getattr(store, method).remote(session_id, *args, **kwargs)
+    start = time.perf_counter()
+    result, actor_s, dispatch_s, shard = await store.timed_call.remote(session_id, method, time.time(), args, kwargs)
+    rtt_s = time.perf_counter() - start
+    observation.setdefault("trace_store", []).append(
+        {
+            "method": method,
+            "shard": shard,
+            "rtt_s": rtt_s,
+            "actor_s": actor_s,
+            "dispatch_s": dispatch_s,
+            "wait_transport_s": max(0.0, rtt_s - actor_s),
+        }
+    )
+    return result
+
+
+_SESSION_SHARD_METHODS = frozenset(
+    {
+        "search",
+        "search_text",
+        "insert",
+        "commit_turn",
+        "commit_multimodal_turn",
+        "timed_call",
+        "export_session",
+        "export_training_trace",
+        "export_partial_training_trace",
+        "keys",
+        "release",
+        "get_or_create",
+        "get_turn_tokens",
+        "find_multimodal_prefix",
+        "find_multimodal_text_prefix",
+        "_match_nodes",
+    }
+)
+_FANOUT_SHARD_METHODS = frozenset({"release_sessions", "list_sessions", "release_all", "get_objects"})
+_ALL_SHARD_METHODS = _SESSION_SHARD_METHODS | _FANOUT_SHARD_METHODS
+
+
+def _configured_shard_count() -> int | None:
+    raw = os.environ.get("XTUNER_TRACE_STORE_SHARDS")
+    if raw is None:
+        return None
+    try:
+        count = int(raw)
+    except ValueError as exc:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}") from exc
+    if count < 1:
+        raise ValueError(f"XTUNER_TRACE_STORE_SHARDS must be a positive int, got {raw!r}")
+    return count
+
+
+def _shard_actor_name(index: int) -> str:
+    return _STORE_NAME if index == 0 else f"{_STORE_NAME}_shard_{index}"
+
+
+def _session_shard_index(session_id: Any, num_shards: int) -> int:
+    return zlib.crc32(str(session_id).encode("utf-8")) % num_shards
+
+
+@ray.remote(num_cpus=0)
+def _reduce_shard_results(*chunks: Any, ordered_ids: list[Any] | None = None) -> Any:
+    """Combine parallel shard RPC results while preserving contract types."""
+    if ordered_ids is not None:
+        released: set[Any] = set()
+        for chunk in chunks:
+            released.update(chunk)
+        return [sid for sid in ordered_ids if sid in released]
+    if all(chunk is None for chunk in chunks):
+        return None
+    merged: list[Any] = []
+    for chunk in chunks:
+        merged.extend(chunk)
+    return merged
+
+
+class _ShardedMethod:
+    def __init__(self, handle: "ShardedTraceStoreHandle", name: str):
+        self._handle = handle
+        self._name = name
+
+    def remote(self, *args, **kwargs):
+        return self._handle._remote(self._name, args, kwargs)
+
+
+class ShardedTraceStoreHandle:
+    """Thin cross-node sharded handle matching ``RolloutTraceStore``'s RPC
+    surface."""
+
+    def __init__(self, shards: Sequence[Any]):
+        self._shards = tuple(shards)
+        if not self._shards:
+            raise ValueError("ShardedTraceStoreHandle requires at least one shard")
+
+    def _shard_for(self, session_id: Any):
+        return self._shards[_session_shard_index(session_id, len(self._shards))]
+
+    def _remote(self, name: str, args: tuple, kwargs: dict):
+        if name in _SESSION_SHARD_METHODS:
+            session_id = args[0] if args else kwargs["session_id"]
+            return getattr(self._shard_for(session_id), name).remote(*args, **kwargs)
+        if name == "release_sessions":
+            session_ids = list(args[0] if args else kwargs["session_ids"])
+            discard = kwargs.get("discard", False)
+            ordered = list(dict.fromkeys(session_ids))
+            if not ordered:
+                return ray.put([])
+            buckets: list[list[Any]] = [[] for _ in self._shards]
+            for sid in ordered:
+                # Only the routing index stringifies the ID; buckets keep original types.
+                buckets[_session_shard_index(sid, len(self._shards))].append(sid)
+            refs = [
+                shard.release_sessions.remote(bucket, discard=discard)
+                for shard, bucket in zip(self._shards, buckets)
+                if bucket
+            ]
+            if len(refs) == 1:
+                return refs[0]
+            return _reduce_shard_results.remote(*refs, ordered_ids=ordered)
+        if name == "list_sessions":
+            refs = [shard.list_sessions.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "release_all":
+            refs = [shard.release_all.remote() for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        if name == "get_objects":
+            keys = list(args[0] if args else kwargs["keys"])
+            refs = [shard.get_objects.remote(keys) for shard in self._shards]
+            return _reduce_shard_results.remote(*refs)
+        raise AttributeError(name)
+
+    def __getattr__(self, name: str):
+        if name in _ALL_SHARD_METHODS:
+            return _ShardedMethod(self, name)
+        raise AttributeError(name)
+
+
+def _alive_cpu_node_ids() -> list[str]:
+    nodes = [node for node in ray.nodes() if node.get("Alive")]
+    cpu_nodes = [node["NodeID"] for node in nodes if node.get("Resources", {}).get("CPU", 0) > 0]
+    return sorted(cpu_nodes) or sorted(node["NodeID"] for node in nodes)
+
+
+def _validate_declared_shard_count(shard0: Any, expected: int | None) -> int:
+    declared = int(ray.get(shard0.shard_count.remote()))
+    if declared < 1:
+        raise ValueError(f"RolloutTraceStore shard 0 reported invalid shard_count={declared}")
+    if expected is not None and declared != expected:
+        raise ValueError(f"RolloutTraceStore shard count mismatch: configured {expected}, cluster declared {declared}")
+    return declared
+
+
+def _get_or_create_shard(index: int, *, shard_count: int, node_ids: list[str]) -> Any:
+    from ray.util.scheduling_strategies import NodeAffinitySchedulingStrategy
+
+    options: dict[str, Any] = {
+        "name": _shard_actor_name(index),
+        "namespace": _STORE_NAMESPACE,
+        "get_if_exists": True,
+    }
+    if node_ids:
+        options["scheduling_strategy"] = NodeAffinitySchedulingStrategy(
+            node_id=node_ids[index % len(node_ids)], soft=True
+        )
+    actor_class: Any = RolloutTraceStore
+    return actor_class.options(**options).remote(shard_count=shard_count)
+
+
+def _connect_or_spawn_shards(shard0: Any, declared: int) -> tuple[Any, ...]:
+    node_ids = _alive_cpu_node_ids()
+    shards = [shard0]
+    for index in range(1, declared):
+        shards.append(_get_or_create_shard(index, shard_count=declared, node_ids=node_ids))
+    return tuple(shards)
+
+
+def _discover_existing_shards(shard0: Any, declared: int) -> list[Any]:
+    """Attach only when shard 0's declared shard set is completely present."""
+    shards = [shard0]
+    for index in range(1, declared):
+        try:
+            shards.append(ray.get_actor(_shard_actor_name(index), namespace=_STORE_NAMESPACE))
+        except ValueError:
+            return []
+    return shards
+
+
+def get_store():
+    """Process-local cached handle to the store actor(s).
+
+    Shard 0 always uses the reserved ``(namespace, name)`` pair; additional
+    shards are named ``<store>_shard_<i>``. ``get_if_exists=True`` attaches to
+    an existing deployment atomically, while an explicit
+    ``XTUNER_TRACE_STORE_SHARDS`` must match its declared shard count. A
+    single-shard deployment returns the raw ``ActorHandle`` with no wrapper.
 
     Returns:
-        ActorHandle: Handle to the ``RolloutTraceStore`` actor.
+        ActorHandle: Handle to the ``RolloutTraceStore`` actor (or sharded handle).
     """
     global _handle_cache
     if _handle_cache is not None:
         return _handle_cache
 
-    try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
+    configured = _configured_shard_count()
+    node_ids = _alive_cpu_node_ids()
+    shard0 = _get_or_create_shard(0, shard_count=configured or 1, node_ids=node_ids)
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    if declared == 1:
+        _handle_cache = shard0
         return _handle_cache
-    except ValueError:
-        pass
-
-    import time as _time
-
-    for attempt in range(10):
-        try:
-            _handle_cache = RolloutTraceStore.options(
-                name=_STORE_NAME,
-                namespace=_STORE_NAMESPACE,
-            ).remote()
-            return _handle_cache
-        except ValueError as exc:
-            try:
-                _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
-                return _handle_cache
-            except ValueError:
-                get_logger().debug(f"RolloutTraceStore bootstrap retry {attempt}: {exc}")
-                _time.sleep(0.2 * (attempt + 1))
-                continue
-
-    raise RuntimeError(
-        f"RolloutTraceStore: failed to acquire named actor "
-        f"{_STORE_NAME!r} in namespace {_STORE_NAMESPACE!r} after retries"
-    )
+    _handle_cache = ShardedTraceStoreHandle(_connect_or_spawn_shards(shard0, declared))
+    return _handle_cache
 
 
 # reasoning rl may be not initialized
 def get_existing_store():
-    """Return the existing singleton store actor without creating one."""
+    """Return the existing store handle without creating actors."""
     global _handle_cache
     if not ray.is_initialized():
         _handle_cache = None
@@ -1161,10 +1545,19 @@ def get_existing_store():
     if _handle_cache is not None:
         return _handle_cache
 
+    configured = _configured_shard_count()
     try:
-        _handle_cache = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
+        shard0 = ray.get_actor(_STORE_NAME, namespace=_STORE_NAMESPACE)
     except ValueError:
         return None
+    declared = _validate_declared_shard_count(shard0, expected=configured)
+    if declared == 1:
+        _handle_cache = shard0
+        return _handle_cache
+    shards = _discover_existing_shards(shard0, declared)
+    if not shards:
+        return None
+    _handle_cache = ShardedTraceStoreHandle(shards)
     return _handle_cache
 
 
