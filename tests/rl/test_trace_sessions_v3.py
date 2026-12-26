@@ -83,7 +83,7 @@ def test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal(s
     assert len(result) == 1
     trace = result[0]
     assert trace["input_ids"] == [11, 12, 21, 13, 22, 23]
-    assert trace["labels"] == [-100, -100, 21, -100, 22, 23]
+    assert trace["labels"] == [-100, -100, 21, -100, -100, -100]
     assert trace["logprobs"] == [0, 0, -0.3, 0, -0.4, -0.5]
     assert trace["prompt_ids"] == [11, 12]
     assert trace["response_ids"] == [21, 13, 22, 23]
@@ -98,13 +98,19 @@ def test_linear_export_preserves_tokens_logprobs_versions_experts_and_terminal(s
     assert with_stats == result
     assert stats == {
         "observed_generated_tokens": 3,
-        "supervised_tokens": 3,
-        "dropped_generated_tokens": 0,
+        "supervised_tokens": 1,
+        "dropped_generated_tokens": 2,
+        "truncated_masked_tokens": 2,
         "rollback_dropped_tokens": 0,
         "unpromoted_ancestor_tokens": 0,
         "rollback_dropped_request_ids": [],
         "unpromoted_ancestor_request_ids": [],
     }
+    [full], full_stats = ray.get(
+        store.export_session.remote("s", ["r0", "r1"], mask_truncated_turns=False, return_stats=True)
+    )
+    assert full == {**trace, "labels": [-100, -100, 21, -100, 22, 23]}
+    assert full_stats == {**stats, "supervised_tokens": 3, "dropped_generated_tokens": 0, "truncated_masked_tokens": 0}
     assert ray.get(store.keys.remote("s")) == ["P", "PA", "PAT", "PATB"]
     prefix, cached = ray.get(store.search.remote("s", "PATBmore", filter_none=True))
     assert prefix == "PATB"
@@ -277,6 +283,7 @@ def test_rollback_records_retracted_request_when_a_retained_leaf_covers_its_resp
         "observed_generated_tokens": 2,
         "supervised_tokens": 2,
         "dropped_generated_tokens": 0,
+        "truncated_masked_tokens": 0,
         "rollback_dropped_tokens": 0,
         "unpromoted_ancestor_tokens": 0,
         "rollback_dropped_request_ids": ["bad"],
@@ -371,6 +378,7 @@ def test_rollback_does_not_promote_an_original_internal_request_to_a_leaf(store)
         "observed_generated_tokens": 6,
         "supervised_tokens": 1,
         "dropped_generated_tokens": 5,
+        "truncated_masked_tokens": 0,
         "rollback_dropped_tokens": 3,
         "unpromoted_ancestor_tokens": 2,
         "rollback_dropped_request_ids": ["child"],
@@ -430,6 +438,7 @@ def test_rollback_can_leave_no_original_leaf_and_still_accounts_for_all_tokens(s
         "observed_generated_tokens": 3,
         "supervised_tokens": 0,
         "dropped_generated_tokens": 3,
+        "truncated_masked_tokens": 0,
         "rollback_dropped_tokens": 2,
         "unpromoted_ancestor_tokens": 1,
         "rollback_dropped_request_ids": ["bad"],

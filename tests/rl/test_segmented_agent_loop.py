@@ -1,6 +1,7 @@
 """Segmented public Loop contracts through real CPU Ray, Store and HTTP Teacher."""
 
 import asyncio
+import json
 import sys
 from builtins import ExceptionGroup
 from collections import Counter
@@ -147,7 +148,7 @@ def ship_test_runners():
 
 
 @asynccontextmanager
-async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=False):
+async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=False, truncate_left=False):
     # 各测试独立使用固定 SID 21/22，模块级 Ray Actor 会保留上一场测试的废弃记录。
     store = get_store()
     assert not await store.list_sessions.remote()
@@ -180,7 +181,7 @@ async def services(tmp_path, policy="immediate", *, block_teacher=False, r3=Fals
                     {
                         "index": 0,
                         "message": {"role": "assistant", "content": "" if silent else "ok"},
-                        "finish_reason": "stop",
+                        "finish_reason": "length" if truncate_left and "left" in content else "stop",
                         "output_ids": [] if silent else [2],
                         "output_token_logprobs": [] if silent else [[-0.25, 2]],
                         **(
@@ -418,6 +419,47 @@ def test_teacher_scores_each_segment_once_at_the_configured_stage(tmp_path, mode
                 assert report["admission"]["group"]["accepted"] == 2
             for part in parts:
                 discard_rollout_state(part)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize(
+    "options,score,reason",
+    [
+        ({}, 0.08, "accepted"),
+        ({"min_reward_std": 0.05}, 0.0, "same_reward"),
+        ({"min_reward_std": 0.05}, 0.08, "low_reward_std"),
+        ({"min_reward_std": 0.05}, 0.1, "accepted"),
+    ],
+)
+def test_group_reward_std_uses_each_valid_session_once(tmp_path, options, score, reason):
+    async def scenario():
+        async with services(tmp_path) as rig:
+            loop, _ = rig.build(**options)
+            # 两个有效 SID 分别有一片、两片监督。按叶加权会误拒恰好达到阈值的组。
+            parts = await loop.generate_group(
+                [state(21, score=0.0, silent=True), state(22, "two", score=score), state(23, "failure")]
+            )
+            if reason == "accepted":
+                assert Counter(p.session_id for p in parts) == {21: 1, 22: 2}
+                assert all(p.status == Status.COMPLETED for p in parts)
+                for part in parts:
+                    discard_rollout_state(part)
+            else:
+                assert Counter(p.session_id for p in parts) == {21: 1, 22: 1}
+                assert all(p.status == Status.FILTERED and p.train_meta is None for p in parts)
+            assert not await get_store().list_sessions.remote()
+            decisions = [
+                event["data"]
+                for path in (tmp_path / "observability").glob("events.*.jsonl")
+                for event in map(json.loads, path.read_text().splitlines())
+                if event["event"] == "admission_decided" and event["data"].get("group_decision_id")
+            ]
+            assert len(decisions) == 2
+            assert {d["reason"] for d in decisions} == {reason}
+            assert len({d["group_decision_id"] for d in decisions}) == 1
+            if reason == "low_reward_std":
+                assert all(d["reward_std"] == pytest.approx(0.04) and d["min_reward_std"] == 0.05 for d in decisions)
 
     asyncio.run(scenario())
 

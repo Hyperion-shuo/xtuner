@@ -134,6 +134,7 @@ flowchart LR
 - Agent未显式请求`return_token_ids=True`时，响应清理同时剥离内部采集的`prompt_token_ids`与输出token IDs，避免原生Agent保存多轮响应时放大轨迹文件。清理在真实字段写入Store之后进行；显式请求仍保留。PR #2353及真实OpenAI/Anthropic HTTP回归见`test_session_response_payload.py`。
 - 训练 driver 在构建模型前持有共享 TraceStore；已交接的 MoE ObjectRef 通过引用计数存活。旧 Trie 导出接口继续可用。相同 SID、相同完整文本的独立采样沿用基线 `Conflicting trace write` 显式拒绝，原采样不覆盖，不自动重放；多版本存储留待独立 PR。
 - `TrialAgentLoopConfig` 接入既有 AgentLoopManager。配置声明 Trial、模型地址、序列上限和阶段时长；正式实验显式选择 `dispatch_mode="ray_task"`。失败结果不赋 0 分，pack 超长在导出边界拒绝；上下文触顶和末轮 `length` 传给既有 OverlongRLOO。
+- 默认 `mask_truncated_turns=True` 将每个 `finish_reason="length"` 的回复标签设为 `-100`。可设 `unmask_truncated_turns_at_score=-1.0`，仅当 `TrialResult.score` 等于指定分数时保留这些标签。默认值 `None` 关闭此例外。超时补分不触发例外，回滚和共享前缀去重仍生效。
 - 每次 Attempt 结算后永久退休模型 SID，当前要求异步生产策略 `tail_batch_trigger_size=-1`；共卡与非共卡任务配置均在启动前拒绝 expired rerollout，避免复用旧 SID 或把叶分支误算为独立采样。
 - EnvGateway 的 `env.url` 仅作命令/文件控制面使用；没有声明的业务端口映射时，服务端点解析明确报错。需要跨容器服务的任务使用 OpenSandbox。
 - SessionServer 按请求模板构造真实 token，校验后写入本轮 delta/response；Trie 父指针保留真实路径。导出时 None 表示选择服务端已提交请求，空列表表示没有观测；显式观测必须覆盖路径上的全部请求来源，不能由节点 ID 补齐。正常观测缺失返回 `TRACE_INCOMPLETE`，已提交节点丢失 provenance、混合 R3 或错误的 prompt 首节点则抛出异常，避免持续补采掩盖框架错误。
@@ -283,6 +284,8 @@ flowchart LR
 `mypy --follow-imports=silent tests/rl/typecheck_agent_loop.py`检查公开的本地、Actor、Router及配置构建返回类型，已纳入既有mypy入口。Actor方法显式声明共用的`enable_partial_rollout`参数，避免未声明类型的`**kwargs`使Ray装饰器丢失返回类型。
 
 成员过滤要求同一SID的全部分段完成、且至少一个分段有监督token；同一SID的TITO分段只算一次Attempt。生成时沙箱私有评分已完成，第一次过滤服务于后续可选批量Judger。Judger、任务校验或Teacher可能改变奖励或状态，因此后处理后再次过滤成员，最后才检查`min_valid_attempts`与可选的奖励差异要求。`admission/sample`与`admission/group`分别记录两个操作的耗时；拒绝原因在相应分支记录，不用原因字符串决定是否接受。
+
+`min_reward_std` 默认值为 `0.0`，关闭标准差过滤。设置正阈值后，每个有效 SID 的最终奖励只计一次。组内总体标准差低于阈值时整组过滤，等于阈值时保留。有效成员不足和已开启的同分检查先执行，分别保留 `too_few_attempts` 和 `same_reward` 的原因。阈值与最终奖励使用同一量纲，例如在 `[-1, 1]` 下的 `0.05` 对应原始 `[0, 1]` 下的 `0.025`。
 
 ```mermaid
 flowchart LR

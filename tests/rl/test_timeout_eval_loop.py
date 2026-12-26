@@ -92,6 +92,33 @@ def build(rig, **options):
     return rig.build(trial_cfg=TimedRunnerConfig(), budgets=Budgets(attempt=10, agent=2, request=5), **options)
 
 
+def test_truncated_turns_only_unmasked_for_matching_trial_score(tmp_path):
+    async def scenario():
+        async with services(tmp_path, truncate_left=True) as rig:
+            default, _ = build(rig)
+            enabled, _ = build(rig, unmask_truncated_turns_at_score=-1.0, train_on_timeout=True, timeout_reward=-1.0)
+            # 两条分支共用首轮，只有左分支截断。超时补分与真实最低分数值相同。
+            for sid, loop, data, score, supervised in (
+                (21, default, dict(normal=True, score=-1.0), -1.0, 2),
+                (22, enabled, dict(normal=True, score=-1.0), -1.0, 3),
+                (23, enabled, dict(normal=True, score=-0.2), -0.2, 2),
+                (24, enabled, dict(normal=True, score=1.0), 1.0, 2),
+                (25, enabled, dict(failure_code="AGENT_TIMEOUT"), -1.0, 2),
+            ):
+                parts = await loop.generate_sample(input_state(sid, **data))
+                assert len(parts) == 2
+                assert all(part.reward == {"score": score} for part in parts)
+                assert sum(part.train_meta.supervised_tokens for part in parts) == supervised
+                for part in parts:
+                    discard_rollout_state(part)
+            failed = await enabled.generate_sample(input_state(26, failure_code="VERIFIER_INCOMPLETE"))
+            assert len(failed) == 1 and failed[0].status == Status.FAILED and failed[0].reward is None
+            discard_rollout_state(failed[0])
+            assert not await get_store().list_sessions.remote()
+
+    asyncio.run(scenario())
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_real_agent_timeout_policy_keeps_execution_truth_and_shared_branches(tmp_path, enabled):
     async def scenario():

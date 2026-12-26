@@ -10,6 +10,7 @@ from dataclasses import asdict, dataclass
 from logging import Logger
 from math import isfinite
 from pathlib import Path
+from statistics import pstdev
 from typing import Any, Literal, NotRequired, TypedDict, cast
 from weakref import WeakKeyDictionary
 
@@ -265,6 +266,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     require_turn_provenance: Literal[True] = True  # Always strict; advertises the existing Trainer capability.
     enable_last_assistant_rollback: bool = False  # 保留既有默认；mini-swe 正式配方显式开启。
     mask_truncated_turns: bool = True  # 默认将 finish_reason=="length" 的单轮标签掩码为 -100；依赖截断叶施加惩罚的场景（如 OverlongRLOO）可显式传 False。
+    unmask_truncated_turns_at_score: float | None = Field(default=None, allow_inf_nan=False)
     dispatch_mode: Literal["local", "ray_task"] = "local"  # 保持公共默认；正式实验配方显式选 ray_task。
     trial_cpus: float = Field(default=1, gt=0)  # 模型 placement group 之外的 CPU 额度。
     trial_cfg: TrialConfig
@@ -284,6 +286,7 @@ class TrialAgentLoopConfig(AgentLoopConfig[list[RolloutState]]):
     shared_ramp_step: int = Field(default=8, gt=0)
     min_valid_attempts: int = Field(default=2, ge=2)
     require_reward_variation: bool = True
+    min_reward_std: float = Field(default=0.0, ge=0.0, allow_inf_nan=False)
     observability: bool = True
     rate_limit_backoff_s: float = Field(default=5.0, gt=0)
 
@@ -493,6 +496,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         if self.config.mode == "eval":
             return None
         request_ids: list[str] | None
+        mask_truncated = self.config.mask_truncated_turns
         if isinstance(execution_outcome, Failure):
             if not (self.config.train_on_timeout and execution_outcome.code == "AGENT_TIMEOUT"):
                 return None
@@ -501,6 +505,10 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
             request_ids = None
         else:
             request_ids = execution_outcome.observed_request_ids
+            # 仅已判分的 Trial 可解除截断掩码，超时补分仍沿用原策略。
+            unmask_score = self.config.unmask_truncated_turns_at_score
+            if unmask_score is not None and execution_outcome.score == unmask_score:
+                mask_truncated = False
         observation = current_observation()
         exported: list[TraceData] | Failure
         try:
@@ -509,7 +517,7 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
                     ctx.session_id,
                     request_ids,
                     enable_last_assistant_rollback=self.config.enable_last_assistant_rollback,
-                    mask_truncated_turns=self.config.mask_truncated_turns,
+                    mask_truncated_turns=mask_truncated,
                     return_stats=observation is not None,
                 )
                 if isinstance(result, tuple):
@@ -770,12 +778,22 @@ class TrialAgentLoop(BaseAgentLoop[list[RolloutState]]):
         if len(attempts) < self.config.min_valid_attempts:
             record_admission_decision(samples, stage="group", accepted=False, reason="too_few_attempts")
             return await _discard_training_group(samples)
-        if (
-            self.config.require_reward_variation
-            and len({cast(dict[str, Any], part.reward)["score"] for part in attempts.values()}) < 2
-        ):
-            record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
-            return await _discard_training_group(samples)
+        if self.config.require_reward_variation or self.config.min_reward_std > 0:
+            scores = [cast(dict[str, Any], part.reward)["score"] for part in attempts.values()]
+            if self.config.require_reward_variation and len(set(scores)) < 2:
+                record_admission_decision(samples, stage="group", accepted=False, reason="same_reward")
+                return await _discard_training_group(samples)
+            # 有效 SID 已去重，按每条轨迹的最终奖励计算总体标准差，等于阈值时保留。
+            if self.config.min_reward_std > 0 and (std := pstdev(scores)) < self.config.min_reward_std:
+                record_admission_decision(
+                    samples,
+                    stage="group",
+                    accepted=False,
+                    reason="low_reward_std",
+                    reward_std=std,
+                    min_reward_std=self.config.min_reward_std,
+                )
+                return await _discard_training_group(samples)
         record_admission_decision(samples, stage="group", accepted=True, reason="accepted")
         return samples
 
