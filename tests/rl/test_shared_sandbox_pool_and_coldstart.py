@@ -364,6 +364,8 @@ def test_sandbox_trial_use_overlaps_prepare_and_preinstall_and_overrides_box_res
         trial._services = {}
 
         class DummyCfg(TrialConfig):
+            runtime_mount: None = None
+
             def build(self, ctx):
                 raise NotImplementedError
 

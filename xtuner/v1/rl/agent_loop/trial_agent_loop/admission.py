@@ -40,6 +40,68 @@ class _WaitEntry:
     weight: float
 
 
+class FairWaitQueue:
+    """Share one weighted selection across all waiters woken on the same event loop."""
+
+    def __init__(self) -> None:
+        self._wait_seq = 0
+        self._grant_seq = 0
+        self._entries: set[_WaitEntry] = set()
+        self._named = 0
+        self._selected: _WaitEntry | None = None
+        self._last_grant: dict[str, int] = {}
+        self.in_flight: dict[str, int] = {}
+
+    def __len__(self) -> int:
+        return len(self._entries)
+
+    def _priority(self, entry: _WaitEntry) -> tuple[float, int, int]:
+        task = entry.task_id or ""
+        return self.in_flight.get(task, 0) / entry.weight, self._last_grant.get(task, -1), entry.seq
+
+    def enqueue(self, task_id: str | None, weight: float) -> _WaitEntry:
+        self._wait_seq += 1
+        entry = _WaitEntry(self._wait_seq, task_id, float(weight))
+        self._entries.add(entry)
+        if task_id is not None:
+            self._named += 1
+        if self._selected is not None and self._priority(entry) < self._priority(self._selected):
+            self._selected = entry
+        return entry
+
+    def try_grant(self, entry: _WaitEntry) -> bool:
+        # 整轮唤醒共用一次选择。全部任务匿名时仍由先就绪的请求直接获得名额。
+        if self._selected is None and self._named:
+            self._selected = min(self._entries, key=self._priority)
+        if self._selected is not None and self._selected is not entry:
+            return False
+        self.discard(entry)
+        if entry.task_id is not None:
+            self._grant_seq += 1
+            self.in_flight[entry.task_id] = self.in_flight.get(entry.task_id, 0) + 1
+            self._last_grant[entry.task_id] = self._grant_seq
+        return True
+
+    def discard(self, entry: _WaitEntry) -> bool:
+        """Return whether removing this waiter invalidated a pending selection."""
+        if entry not in self._entries:
+            return False
+        self._entries.remove(entry)
+        if entry.task_id is not None:
+            self._named -= 1
+        if self._selected is not None and (self._selected is entry or not self._named):
+            self._selected = None
+            return True
+        return False
+
+    def release(self, task_id: str | None) -> None:
+        if task_id is not None:
+            self._selected = None
+            self.in_flight[task_id] -= 1
+            if not self.in_flight[task_id]:
+                del self.in_flight[task_id]
+
+
 class AdaptiveConcurrencyGate:
     def __init__(
         self,
@@ -68,7 +130,7 @@ class AdaptiveConcurrencyGate:
         self.allocate_interval_s = float(allocate_interval_s)
         self.context = dict(context or {})
         self.logger = logging.getLogger(__name__)
-        self.limit, self.n, self.waiters = (0 if probe else 1), 0, 0
+        self.limit, self.n = (0 if probe else 1), 0
         self.credit: int | None
         self.mode, self.credit = ("cold", 0) if probe else ("passive", None)
         self.next_tick = self.cool_until = 0.0
@@ -85,11 +147,7 @@ class AdaptiveConcurrencyGate:
         self.changed = asyncio.Event()
         self.health = None
         self.rate_limited_count = 0
-        self._wait_seq = 0
-        self._grant_seq = 0
-        self._wait_entries: list[_WaitEntry] = []
-        self._task_in_flight: dict[str, int] = {}
-        self._task_last_grant: dict[str, int] = {}
+        self._queue = FairWaitQueue()
 
     def configure_pacing(self, *, allocate_interval_s: float | None = None, ramp_step: int | None = None) -> None:
         if allocate_interval_s is not None:
@@ -122,20 +180,9 @@ class AdaptiveConcurrencyGate:
         self.alarm = asyncio.get_running_loop().call_later(delay, self.tick_due)
         self._alarm_at = wake_at
 
-    def _is_next_waiter(self, entry: _WaitEntry) -> bool:
-        if not self._wait_entries:
-            return True
-        if all(item.task_id is None for item in self._wait_entries):
-            return True
-        best = min(
-            self._wait_entries,
-            key=lambda item: (
-                self._task_in_flight.get(item.task_id or "", 0) / item.weight,
-                self._task_last_grant.get(item.task_id or "", -1),
-                item.seq,
-            ),
-        )
-        return best is entry
+    @property
+    def waiters(self) -> int:
+        return len(self._queue)
 
     def control(self, mode, limit, reason):
         if self.mono() < self.cool_until:
@@ -160,7 +207,7 @@ class AdaptiveConcurrencyGate:
                 "age_s": None if self.last_stamp is None else self.utc() - self.last_stamp,
                 "cooldown_s": max(0, self.cool_until - self.mono()),
                 "rate_limited_count": self.rate_limited_count,
-                "task_in_flight": dict(self._task_in_flight) if self._task_in_flight else None,
+                "task_in_flight": dict(self._queue.in_flight) if self._queue.in_flight else None,
             }
             self.logger.info(f"sandbox admission {self.mode} -> {mode} {json.dumps(event, sort_keys=True)}")
         self.mode, self.limit, self.health = mode, limit, health
@@ -220,10 +267,7 @@ class AdaptiveConcurrencyGate:
     async def acquire(self, *, task_id: str | None = None, weight: float = 1.0):
         if task_id is not None and (isinstance(weight, bool) or not isfinite(weight) or weight <= 0.0):
             raise ValueError("weight must be a positive finite float")
-        self._wait_seq += 1
-        entry = _WaitEntry(seq=self._wait_seq, task_id=task_id, weight=float(weight))
-        self._wait_entries.append(entry)
-        self.waiters += 1
+        entry = self._queue.enqueue(task_id, weight)
         try:
             while True:
                 now = self.mono()
@@ -241,22 +285,16 @@ class AdaptiveConcurrencyGate:
                 )
                 admit_ok = not self.polling and now >= self.cool_until and self.n < self.limit and credit_ok
                 pacing_ok = self.allocate_interval_s <= 0.0 or now >= self._next_alloc_at
-                if admit_ok and pacing_ok and self._is_next_waiter(entry):
+                if admit_ok and pacing_ok and self._queue.try_grant(entry):
                     ticket = Ticket(started=self.utc())
                     if self.probe is not None:
                         self.unseen.add(ticket)
                     if self.credit is not None:
                         self.credit -= 1
                     self.n += 1  # 检查与扣票之间不 await，全部样本共享这一笔本地额度。
-                    if task_id is not None:
-                        self._grant_seq += 1
-                        self._task_in_flight[task_id] = self._task_in_flight.get(task_id, 0) + 1
-                        self._task_last_grant[task_id] = self._grant_seq
                     if self.allocate_interval_s > 0.0:
                         self._next_alloc_at = now + self.allocate_interval_s
-                    if entry in self._wait_entries:
-                        self._wait_entries.remove(entry)
-                    if self._wait_entries:
+                    if self.waiters:
                         if self.allocate_interval_s <= 0.0:
                             self.pulse()
                         else:
@@ -269,9 +307,8 @@ class AdaptiveConcurrencyGate:
                     self._schedule_alarm(wake_at)
                 await self.changed.wait()
         finally:
-            if entry in self._wait_entries:
-                self._wait_entries.remove(entry)
-            self.waiters -= 1
+            if self._queue.discard(entry):
+                self.pulse()
             if not self.waiters and self.alarm is not None:
                 self.alarm.cancel()
                 self.alarm = None
@@ -281,12 +318,7 @@ class AdaptiveConcurrencyGate:
         finally:
             ticket.ended = self.utc()
             self.n -= 1
-            if task_id is not None:
-                rem = self._task_in_flight.get(task_id, 0) - 1
-                if rem > 0:
-                    self._task_in_flight[task_id] = rem
-                else:
-                    self._task_in_flight.pop(task_id, None)
+            self._queue.release(task_id)
             self.pulse()
 
     def on_rate_limited(self):

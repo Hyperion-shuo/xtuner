@@ -33,7 +33,7 @@ from xtuner.v1.rl.agent_loop.agent_loop import (
     apply_glm_tool_protocol,
     maybe_filter_invalid_sample,
 )
-from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate
+from xtuner.v1.rl.agent_loop.trial_agent_loop.admission import AdaptiveConcurrencyGate, FairWaitQueue
 from xtuner.v1.rl.agent_loop.trial_agent_loop.observation import observe_trial
 from xtuner.v1.rl.agent_loop.trial_agent_loop.trial.base import (
     Budgets,
@@ -92,13 +92,6 @@ class _TraceSession:
     stats: TraceExportStats | None = None
 
 
-@dataclass(eq=False)
-class _FixedWaitEntry:
-    seq: int
-    task_id: str | None
-    weight: float
-
-
 class _SharedFixedGate:
     """Weighted fair work-stealing fixed-limit gate with optional pre-create pacing."""
 
@@ -106,13 +99,8 @@ class _SharedFixedGate:
         self.max = maximum
         self.allocate_interval_s = float(allocate_interval_s)
         self.n = 0
-        self.waiters = 0
         self._next_alloc_at = 0.0
-        self._wait_seq = 0
-        self._grant_seq = 0
-        self._wait_entries: list[_FixedWaitEntry] = []
-        self._task_in_flight: dict[str, int] = {}
-        self._task_last_grant: dict[str, int] = {}
+        self._queue = FairWaitQueue()
         self._changed = asyncio.Event()
         self._alarm: asyncio.TimerHandle | None = None
         self._alarm_at: float | None = None
@@ -138,40 +126,22 @@ class _SharedFixedGate:
         self._alarm = asyncio.get_running_loop().call_later(delay, self._tick_due)
         self._alarm_at = wake_at
 
-    def _is_next_waiter(self, entry: _FixedWaitEntry) -> bool:
-        if not self._wait_entries or all(item.task_id is None for item in self._wait_entries):
-            return True
-        best = min(
-            self._wait_entries,
-            key=lambda item: (
-                self._task_in_flight.get(item.task_id or "", 0) / item.weight,
-                self._task_last_grant.get(item.task_id or "", -1),
-                item.seq,
-            ),
-        )
-        return best is entry
+    @property
+    def waiters(self) -> int:
+        return len(self._queue)
 
     @asynccontextmanager
     async def acquire(self, *, task_id: str | None = None, weight: float = 1.0):
-        self._wait_seq += 1
-        entry = _FixedWaitEntry(seq=self._wait_seq, task_id=task_id, weight=float(weight))
-        self._wait_entries.append(entry)
-        self.waiters += 1
+        entry = self._queue.enqueue(task_id, weight)
         try:
             while True:
                 now = time.monotonic()
                 pacing_ok = self.allocate_interval_s <= 0.0 or now >= self._next_alloc_at
-                if self.n < self.max and pacing_ok and self._is_next_waiter(entry):
+                if self.n < self.max and pacing_ok and self._queue.try_grant(entry):
                     self.n += 1
-                    if task_id is not None:
-                        self._grant_seq += 1
-                        self._task_in_flight[task_id] = self._task_in_flight.get(task_id, 0) + 1
-                        self._task_last_grant[task_id] = self._grant_seq
                     if self.allocate_interval_s > 0.0:
                         self._next_alloc_at = now + self.allocate_interval_s
-                    if entry in self._wait_entries:
-                        self._wait_entries.remove(entry)
-                    if self._wait_entries:
+                    if self.waiters:
                         if self.allocate_interval_s <= 0.0:
                             self._pulse()
                         else:
@@ -181,9 +151,8 @@ class _SharedFixedGate:
                     self._schedule_alarm(self._next_alloc_at)
                 await self._changed.wait()
         finally:
-            if entry in self._wait_entries:
-                self._wait_entries.remove(entry)
-            self.waiters -= 1
+            if self._queue.discard(entry):
+                self._pulse()
             if not self.waiters and self._alarm is not None:
                 self._alarm.cancel()
                 self._alarm = None
@@ -192,12 +161,7 @@ class _SharedFixedGate:
             yield
         finally:
             self.n -= 1
-            if task_id is not None:
-                rem = self._task_in_flight.get(task_id, 0) - 1
-                if rem > 0:
-                    self._task_in_flight[task_id] = rem
-                else:
-                    self._task_in_flight.pop(task_id, None)
+            self._queue.release(task_id)
             self._pulse()
 
 
